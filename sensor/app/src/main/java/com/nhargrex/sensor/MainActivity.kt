@@ -160,6 +160,19 @@ class MainRepository {
             )
             .await()
     }
+
+    suspend fun requestReboot(userId: String) {
+        // This will tell the device to reboot
+        firestore.collection("sensorsRefreshRequest")
+            .document(userId)
+            .set(
+                mapOf(
+                    "r_ts" to (System.currentTimeMillis() / 1000),
+                    "r_cmd" to 3
+                )
+            )
+            .await()
+    }
     suspend fun getDocument(userId: String): SensorData {
         val doc = firestore.collection("sensors")
             .document(userId)
@@ -759,6 +772,16 @@ abstract class AppDatabase : RoomDatabase() {
                                 ORDER BY timestamp DESC
                                 LIMIT 1024
                             );
+                        END;
+                    """.trimIndent())
+
+                        // NEW: Zero Temp Trigger
+                        db.execSQL("""
+                        CREATE TRIGGER IF NOT EXISTS delete_zero_temp_trigger
+                        AFTER INSERT ON sensor_history
+                        WHEN NEW.temp = 0.0
+                        BEGIN
+                            DELETE FROM sensor_history WHERE id = NEW.id;
                         END;
                     """.trimIndent())
                     }
