@@ -1,0 +1,10 @@
+# Copy to cfg.toml (which git ignores) and fill in. These are compiled into the firmware,
+# so rebuild and reflash after changing them.
+[sensor-esp32]
+wifi_ssid = ""
+wifi_psk = ""
+mqtt_url = "mqtt://192.168.1.238:1883"
+mqtt_user = "basement"
+mqtt_pass = ""          # on the Pi: ~/.config/mqtt/basement.env
+device = "basement"     # topics home/<device>/state and home/<device>/status
+interval_s = 60

@@ -53,3 +53,6 @@ videos/
 # security files
 *security-*
 
+
+# ESP32 firmware: Wi-Fi and MQTT credentials (copy cfg.toml.example)
+sensor-esp32/cfg.toml
