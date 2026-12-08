@@ -364,18 +364,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         });
                                     }
                                     3 => {
-                                        // cmd => status
+                                        // cmd => reboot (the app's Reboot the Pi). No reboot loop:
+                                        // after the restart the listener only starts ~30 s in, when
+                                        // this request is past the 15 s window.
                                         log::info!("Command: reboot");
-
                                         match reboot() {
-                                            Ok(()) => {
-                                                log::info!("Reboot requested - OK");    
-                                            }
-                                            Err(_) => {
-                                                log::info!("Reboot requested - Failed");
-                                            }
+                                            Ok(()) => log::info!("Rebooting"),
+                                            Err(e) => log::error!("Reboot failed: {}", e),
                                         }
-                                    } 
+                                    }
                                     _ => {
                                         // not recognized
                                         log::info!("Unknown command recevied!");
@@ -533,11 +530,19 @@ pub fn config_env_var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|e| format!("{}: {}", name, e))
 }
 
+/// Reboots the Pi. The service runs as nhargre1, which may run /usr/sbin/reboot through sudo
+/// without a password (as the daily 07:05 cron job does); `systemctl reboot` would need polkit
+/// rights that a service outside a login session doesn't have. -n: fail rather than ask.
 pub fn reboot() -> std::io::Result<()> {
-    Command::new("systemctl")
-        .arg("reboot")
-        .status()?;
-    Ok(())
+    let out = Command::new("sudo").args(["-n", "/usr/sbin/reboot"]).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("sudo reboot: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
+        ))
+    }
 }
 
 // helper to read shared pin state for door open/closed sensor
