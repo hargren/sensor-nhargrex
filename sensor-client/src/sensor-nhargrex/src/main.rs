@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Also publish the door and the DHT22 to the Pi's MQTT broker, as the ESP32 boards do;
     // sensor-bridge passes them on to Firestore as the garage-door and garage-climate devices.
     let mqtt = mqtt::Mqtt::start();
-    let mqtt_for_worker = mqtt.clone();
+    let mqtt_for_door = mqtt.clone();
     let mqtt_for_monitor = mqtt.clone();
 
     // initialize firestore
@@ -201,12 +201,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // immediate visibility that worker got the event
             log::info!("GPIO worker received event: {:?}", state);
 
-            // MQTT straight away, before the slower DHT22 read and Firestore update. Read the pin
-            // once the reed switch has settled: the interrupt's level can be a bounce.
-            if let Some(m) = &mqtt_for_worker {
-                std::thread::sleep(Duration::from_millis(100));
-                m.door(matches!(read_shared_state(&worker_sensor_state_pin), State::Open));
-            }
 
             // read temp from temp_sensor_secondary_pin
             let worker_sensor_primary_temp_pin = Arc::clone(&worker_sensor_primary_temp_pin);
@@ -248,10 +242,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log::info!("GPIO worker thread exiting");
     });
 
+    // MQTT for door changes has its own thread, woken by every interrupt, so it isn't held up behind
+    // the worker (DHT22 read, then the camera clip and upload: ~9 s after the door opens). It lets
+    // the reed switch settle, takes any bounces with it, and publishes the pin's state.
+    let (door_tx, door_rx) = std::sync::mpsc::channel::<()>();
+    if let Some(m) = mqtt_for_door {
+        let door_pin = sensor_door_pin.clone();
+        std::thread::spawn(move || {
+            while door_rx.recv().is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+                while door_rx.try_recv().is_ok() {}
+                m.door(matches!(read_shared_state(&door_pin), State::Open));
+            }
+        });
+    }
+
     // async interrupt on GPIO sensor door pin
     // sends mspc message to worker thread.
     {
         let tx_int = tx.clone();
+        let door_tx_int = door_tx.clone();
         let interrupt_counter = interrupt_counter.clone();
         let pin_for_cb = sensor_door_pin_for_callback.clone();
 
@@ -260,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut guard = pin_for_cb.lock().unwrap();
         guard.set_async_interrupt(Trigger::Both, move |level| {
             log::debug!("GPIO interrupt callback fired: level={:?}", level);
+            let _ = door_tx_int.send(()); // MQTT thread (fails only if MQTT is off)
 
             let mut last_interrupt_time = interrupt_counter.lock().unwrap();
             let time_of_interrupt = SystemTime::now().duration_since(UNIX_EPOCH).expect("REASON");
