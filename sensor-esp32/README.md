@@ -22,10 +22,10 @@ under `home/basement/`. Watch it from the Pi:
 
 | BME280 | ESP32-S3 |
 |---|---|
-| VIN | 3V3 |
+| VCC (or VIN) | 3V3 |
 | GND | GND |
-| SDA | GPIO8 |
-| SCL | GPIO9 |
+| SDA | GPIO4 |
+| SCL | GPIO5 |
 
 Keep the BME280 a few cm from the board on its wires: the ESP32's warmth reads 1-3 °C high otherwise.
 On the N16R8 avoid GPIO35-37 (used by the PSRAM) and the strapping pins 0, 3, 45, 46.

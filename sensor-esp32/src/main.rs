@@ -5,7 +5,7 @@
 //!   home/<device>/state   {"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234}
 //!   home/<device>/status  "online", or "offline" (sent by the broker if the board vanishes)
 //!
-//! Wiring (BME280 breakout -> ESP32-S3 DevKitC-1): VIN -> 3V3, GND -> GND, SDA -> GPIO8, SCL -> GPIO9.
+//! Wiring (BME280 breakout -> ESP32-S3 DevKitC-1): VCC -> 3V3, GND -> GND, SDA -> GPIO4, SCL -> GPIO5.
 //! Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     let nvs = EspDefaultNvsPartition::take()?;
 
     // --- Sensor
-    let i2c = I2cDriver::new(p.i2c0, p.pins.gpio8, p.pins.gpio9, &I2cConfig::new().baudrate(100.kHz().into()))?;
+    let i2c = I2cDriver::new(p.i2c0, p.pins.gpio4, p.pins.gpio5, &I2cConfig::new().baudrate(100.kHz().into()))?;
     let mut sensor = Sensor::new(i2c)?;
 
     // --- Wi-Fi (failure is not fatal: readings are still logged, and it keeps retrying)
@@ -233,7 +233,7 @@ impl Sensor {
             }
         }
         let Some((addr, id)) = found else {
-            bail!("no sensor at I2C 0x76 or 0x77: check the wiring (SDA GPIO8, SCL GPIO9, 3V3, GND)");
+            bail!("no sensor at I2C 0x76 or 0x77: check the wiring (SDA GPIO4, SCL GPIO5, 3V3, GND)");
         };
         match id {
             0x60 => log::info!("BME280 found at 0x{addr:02x}"),
@@ -243,11 +243,22 @@ impl Sensor {
         let mut delay = Delay::new_default();
         let mut bme = if addr == 0x76 { BME280::new_primary(i2c) } else { BME280::new_secondary(i2c) };
         bme.init(&mut delay).map_err(|e| anyhow!("BME280 init: {e:?}"))?;
+        // The first measurement after a reset returns the chip's power-on register values
+        // (seen as 23.4 °C, 87 %, 673 hPa), so take one and throw it away.
+        let _ = bme.measure(&mut delay);
         Ok(Self { bme, delay })
     }
 
     fn read(&mut self) -> Result<Reading> {
         let m = self.bme.measure(&mut self.delay).map_err(|e| anyhow!("{e:?}"))?;
-        Ok(Reading { temp_c: m.temperature, humidity: m.humidity, pressure_hpa: m.pressure / 100.0 })
+        let r = Reading { temp_c: m.temperature, humidity: m.humidity, pressure_hpa: m.pressure / 100.0 };
+        // The BME280's working range: anything outside it is a bad read, not the weather.
+        if !(-40.0..=85.0).contains(&r.temp_c)
+            || !(0.0..=100.0).contains(&r.humidity)
+            || !(300.0..=1100.0).contains(&r.pressure_hpa)
+        {
+            bail!("reading out of range: {:.2} °C, {:.1} %, {:.1} hPa", r.temp_c, r.humidity, r.pressure_hpa);
+        }
+        Ok(r)
     }
 }
