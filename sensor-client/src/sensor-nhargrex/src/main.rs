@@ -4,6 +4,7 @@
 //
 // See README.md for details.
 //
+mod bme;
 mod dht22;
 mod mqtt;
 use crate::dht22::{Reading, ReadingError, read_dht22};
@@ -70,7 +71,7 @@ const SENSORS_REFRESH_REQUEST_DOCUMENT_ID: FirestoreListenerTarget = FirestoreLi
 const REFRESH_REQUEST_TIMEWINDOW_SECONDS : i64 = -15;
 const DHT22_TEMP_WARNING_F : f32 = 36.0;
 const UPDATE_TEMP_HUMIDITY_FREQUENCY_SECONDS: u64 = 1 * 60; // 1 minute
-const DHT22_ERROR_AFTER: u32 = 10; // failed reads in a row (a few minutes) before MQTT reports the DHT22 as failing
+const BME_ERROR_AFTER: u32 = 3; // failed BME280 reads in a row (minutes) before MQTT reports it as failing
 const CLIP_SECONDS: u32 = 10; // length of a clip recorded for the app's Record button
 
 // Main
@@ -413,21 +414,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let publish_interval = Duration::from_secs(UPDATE_TEMP_HUMIDITY_FREQUENCY_SECONDS);
             let warning_cooldown = Duration::from_secs(8 * 60 * 60); // 8 hours
 
-            // MQTT: door and climate once a minute; the climate status when the DHT22 stops or
-            // starts reading (None = not reported yet, so the first result is always published).
-            let mut last_mqtt_door: Option<Instant> = None;
-            let mut last_mqtt_climate: Option<Instant> = None;
-            let mut dht22_failures: u32 = 0;
-            let mut dht22_ok: Option<bool> = None;
+            // MQTT once a minute: the door, the camera's state and the BME280 (garage-climate), plus
+            // the climate status when the BME280 stops or starts reading (None = not reported yet,
+            // so the first result is always published). The DHT22 below is only for the old
+            // sensors/<uid> document, the notification text and the low-temperature warning.
+            let mut last_mqtt: Option<Instant> = None;
+            let mut climate = bme::Climate::new();
+            let mut bme_failures: u32 = 0;
+            let mut bme_ok: Option<bool> = None;
 
             loop {
                 iv.tick().await;
 
                 if let Some(m) = &mqtt_for_monitor {
-                    if last_mqtt_door.map_or(true, |t| t.elapsed() >= publish_interval) {
+                    if last_mqtt.map_or(true, |t| t.elapsed() >= publish_interval) {
                         m.door(matches!(read_shared_state(&sensor_pin_for_temp_monitor), State::Open));
                         m.camera_state(); // so the camera doesn't show as stale between recordings
-                        last_mqtt_door = Some(Instant::now());
+                        match climate.read() {
+                            Ok(r) => {
+                                bme_failures = 0;
+                                if bme_ok != Some(true) {
+                                    m.climate_status(true, "");
+                                    bme_ok = Some(true);
+                                }
+                                m.climate(r.temp_c, r.humidity, r.pressure_hpa);
+                            }
+                            Err(e) => {
+                                bme_failures += 1;
+                                log::warn!("BME280 ({} in a row): {}", bme_failures, e);
+                                if bme_failures >= BME_ERROR_AFTER && bme_ok != Some(false) {
+                                    m.climate_status(false, &e);
+                                    bme_ok = Some(false);
+                                }
+                            }
+                        }
+                        last_mqtt = Some(Instant::now());
                     }
                 }
 
@@ -438,19 +459,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         if !( (-40.0..=125.0).contains(&temp_f) && (0.0..=100.0).contains(&humidity) ) || (temp_f == 32.0 && humidity == 0.0) {
                             log::warn!("DHT22 reading out of range or invalid, skipping this tick: {:.2}°F, {:.2}%", temp_f, humidity);
                             continue;
-                        }
-
-                        // MQTT: the reading once a minute, and "ok" if the DHT22 was failing
-                        dht22_failures = 0;
-                        if let Some(m) = &mqtt_for_monitor {
-                            if dht22_ok != Some(true) {
-                                m.climate_status(true, "");
-                                dht22_ok = Some(true);
-                            }
-                            if last_mqtt_climate.map_or(true, |t| t.elapsed() >= publish_interval) {
-                                m.climate(temp_f, humidity);
-                                last_mqtt_climate = Some(Instant::now());
-                            }
                         }
 
                         // 2. Warning Logic (Non-blocking)
@@ -492,17 +500,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             }
                         }
                     },
-                    Err(_e) => {
-                        log::debug!("Sensor read error");
-                        dht22_failures += 1;
-                        if let Some(m) = &mqtt_for_monitor {
-                            if dht22_failures >= DHT22_ERROR_AFTER && dht22_ok != Some(false) {
-                                log::warn!("DHT22 failed {} reads in a row", dht22_failures);
-                                m.climate_status(false, "DHT22 not responding");
-                                dht22_ok = Some(false);
-                            }
-                        }
-                    }
+                    Err(_e) => log::debug!("Sensor read error"),
                 }
             }
         }

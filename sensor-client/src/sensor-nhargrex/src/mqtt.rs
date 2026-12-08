@@ -4,7 +4,7 @@
 //
 //   home/garage/status          "online", or "offline" (the broker's last will if this service dies)
 //   home/garage/info            {"service":"sensor-nhargrex","version":"0.1.0"}
-//   home/garage/climate/state   {"temp_f":66.02,"temp_c":18.9,"humidity":40.8}   every minute
+//   home/garage/climate/state   {"temp_c":19.9,"temp_f":67.81,"humidity":39.0,"pressure_hpa":941.6}   every minute (BME280)
 //   home/garage/climate/status  "ok", or "error: <reason>"
 //   home/garage/door/state      {"open":1} or {"open":0}   on every change and every minute
 //   home/garage/cam/state       {"recording":1} while recording a clip for the app, else 0; every minute
@@ -88,16 +88,19 @@ impl Mqtt {
         publish_camera(&self.client, self.recording.load(Ordering::SeqCst));
     }
 
-    pub fn climate(&self, temp_f: f32, humidity: f32) {
-        let temp_c = (temp_f - 32.0) * 5.0 / 9.0;
+    pub fn climate(&self, temp_c: f32, humidity: f32, pressure_hpa: f32) {
+        let temp_f = temp_c * 9.0 / 5.0 + 32.0;
         publish(
             &self.client,
             "climate/state",
-            format!(r#"{{"temp_f":{:.2},"temp_c":{:.2},"humidity":{:.1}}}"#, temp_f, temp_c, humidity),
+            format!(
+                r#"{{"temp_c":{:.2},"temp_f":{:.2},"humidity":{:.1},"pressure_hpa":{:.1}}}"#,
+                temp_c, temp_f, humidity, pressure_hpa
+            ),
         );
     }
 
-    /// ok = false with a reason when the DHT22 keeps failing; ok = true once it reads again.
+    /// ok = false with a reason when the BME280 keeps failing; ok = true once it reads again.
     pub fn climate_status(&self, ok: bool, reason: &str) {
         let status = if ok { "ok".to_string() } else { format!("error: {}", reason) };
         publish(&self.client, "climate/status", status);

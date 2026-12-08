@@ -20,6 +20,7 @@ anyhow = "1.0"
 ctrlc = "3.2"
 libc = "0.2.178"
 rumqttc = { version = "0.24", default-features = false }  # MQTT to the Pi's broker (plain TCP, localhost)
+bme280 = "0.5"  # the garage BME280 on I2C (via rppal's embedded-hal 1.0 support)
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
