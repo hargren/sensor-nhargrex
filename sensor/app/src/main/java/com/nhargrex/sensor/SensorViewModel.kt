@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -148,10 +149,61 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
 
     suspend fun clips(): List<Clip> = uid?.let { repo.clips(it) } ?: emptyList()
 
-    suspend fun clipUrl(clip: Clip): String? = uid?.let { repo.clipUrl(it, clip) }
+    suspend fun clipUrl(clip: Clip): String? = uid?.let { repo.clipUrl(it, clip.name) }
+
+    /** The newest clip's download URL (the camera document names it; otherwise the newest in
+     *  Storage), or null with a message. */
+    suspend fun latestClipUrl(camera: Device): String? {
+        val uid = uid ?: return null
+        return try {
+            val name = camera.lastClip?.takeIf { it.error == null }?.name ?: repo.clips(uid, max = 1).firstOrNull()?.name
+            if (name == null) {
+                message("No clips yet")
+                null
+            } else {
+                repo.clipUrl(uid, name)
+            }
+        } catch (e: Exception) {
+            message("Couldn't open the clip")
+            null
+        }
+    }
+
+    /** Asks the Pi to record a clip, waits until it's uploaded, and returns its download URL
+     *  (or null with a message). Takes the clip's length plus a few seconds. */
+    suspend fun recordClip(camera: Device): String? {
+        val uid = uid ?: return null
+        val rTs = try {
+            repo.requestRecording(uid)
+        } catch (e: Exception) {
+            message("Couldn't ask the Pi to record")
+            return null
+        }
+        val clip = withTimeoutOrNull(RECORD_TIMEOUT_MS) {
+            ui.mapNotNull { s -> s.devices.firstOrNull { it.id == camera.id }?.lastClip?.takeIf { it.request == rTs } }
+                .first()
+        }
+        return when {
+            clip == null -> {
+                message("The Pi didn't send a clip")
+                null
+            }
+            clip.error != null || clip.name == null -> {
+                message("Recording failed: ${clip.error ?: "no clip"}")
+                null
+            }
+            else -> try {
+                repo.clipUrl(uid, clip.name)
+            } catch (e: Exception) {
+                message("Couldn't open the clip")
+                null
+            }
+        }
+    }
 
     companion object {
         const val ANSWER_TIMEOUT_MS = 8_000L
         const val MIN_AUTO_REFRESH_MS = 30_000L
+        const val RECORD_TIMEOUT_MS = 60_000L // 10 s clip, upload, and maybe a door clip first
     }
 }

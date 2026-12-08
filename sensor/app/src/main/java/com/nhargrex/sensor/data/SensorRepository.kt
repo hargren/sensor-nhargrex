@@ -52,6 +52,10 @@ class SensorRepository {
      *  bridge copies to hubs/pi.answered when it answers. */
     suspend fun requestRefresh(uid: String): Long = request(uid, 1)
 
+    /** Asks the door service to record a clip (r_cmd 2); returns the request's r_ts, which it
+     *  copies to the camera's last_clip.request once the clip is uploaded. */
+    suspend fun requestRecording(uid: String): Long = request(uid, 2)
+
     /** Asks the door service to reboot the Pi (r_cmd 3). */
     suspend fun requestReboot(uid: String) {
         request(uid, 3)
@@ -73,8 +77,8 @@ class SensorRepository {
             .take(max)
             .map { Clip(it, clipTime(it)) }
 
-    suspend fun clipUrl(uid: String, clip: Clip): String =
-        storage.getReference("videos/$uid/${clip.name}").downloadUrl.await().toString()
+    suspend fun clipUrl(uid: String, name: String): String =
+        storage.getReference("videos/$uid/$name").downloadUrl.await().toString()
 
     /** security-20251130-175019.mp4 -> its time (the Pi names clips in its local time). */
     private fun clipTime(name: String): Instant? = try {

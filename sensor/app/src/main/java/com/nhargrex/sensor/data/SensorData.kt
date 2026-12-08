@@ -22,7 +22,12 @@ data class Device(
     val readingTime: Instant?,
     val changed: Map<String, Instant?>, // event readings (a door's "open") -> when it last changed
     val rssi: Long?,
+    val lastClip: LastClip?, // the camera's newest clip (written by the door service)
 )
+
+/** The newest camera clip. [request] is the app's record request it answers (null for a clip the
+ *  door took); [error] says why a requested clip failed. */
+data class LastClip(val name: String?, val time: Instant?, val request: Long?, val error: String?)
 
 /** A location's friendly name and icon, from the Pi's config. */
 data class Place(val id: String, val name: String, val icon: String?)
@@ -79,6 +84,9 @@ fun DocumentSnapshot.toDevice(): Device? {
         readingTime = get("reading_time").asInstant(),
         changed = get("changed").asMap().mapValues { (_, v) -> v.asInstant() },
         rssi = get("rssi").asDouble()?.toLong(),
+        lastClip = get("last_clip").asMap().takeIf { it.isNotEmpty() }?.let { c ->
+            LastClip(c["name"] as? String, c["time"].asInstant(), c["request"].asDouble()?.toLong(), c["error"] as? String)
+        },
     )
 }
 

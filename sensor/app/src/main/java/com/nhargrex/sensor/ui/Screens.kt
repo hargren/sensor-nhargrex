@@ -29,8 +29,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.AlertDialog
@@ -124,7 +126,7 @@ fun SensorAppScreen(vm: SensorViewModel, onSignIn: () -> Unit, onPlayClip: (Stri
             when {
                 !ui.signedIn -> SignedOut(onSignIn)
                 screen is Screen.Home -> HomeScreen(ui, onRefresh = { vm.refresh(force = true) }, onOpen = vm::open)
-                screen is Screen.Location -> LocationScreen(ui, screen.id, onOpen = vm::open)
+                screen is Screen.Location -> LocationScreen(ui, screen.id, vm, onOpen = vm::open, onPlayClip)
                 screen is Screen.Sensor -> SensorScreen(ui, screen.id, vm, onPlayClip)
                 screen is Screen.Pi -> PiScreen(ui, onRefresh = { vm.refresh(force = true) }, onReboot = { vm.reboot() })
             }
@@ -241,7 +243,13 @@ private fun Message(text: String) {
 // ----- A location: its sensors as cards with their readings
 
 @Composable
-private fun LocationScreen(ui: UiState, id: String, onOpen: (Screen) -> Unit) {
+private fun LocationScreen(
+    ui: UiState,
+    id: String,
+    vm: SensorViewModel,
+    onOpen: (Screen) -> Unit,
+    onPlayClip: (String) -> Unit,
+) {
     val devices = ui.devicesAt(id)
     if (devices.isEmpty()) {
         Message("No sensors are reporting here yet.")
@@ -252,12 +260,77 @@ private fun LocationScreen(ui: UiState, id: String, onOpen: (Screen) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        items(devices, key = { it.id }) { d -> DeviceCard(d) { onOpen(Screen.Sensor(d.id)) } }
+        items(devices, key = { it.id }) { d ->
+            DeviceCard(d, onClick = { onOpen(Screen.Sensor(d.id)) }) {
+                if (isCamera(d)) CameraControls(d, vm, onPlayClip)
+            }
+        }
+    }
+}
+
+/** The camera's last clip and its Play (the newest clip) and Record (a new 10 s clip) buttons. */
+@Composable
+private fun CameraControls(d: Device, vm: SensorViewModel, onPlayClip: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var opening by remember { mutableStateOf(false) }
+    var recordingAsked by remember { mutableStateOf(false) }
+    var sawRecording by remember { mutableStateOf(false) }
+    val recordingNow = isRecording(d)
+    LaunchedEffect(recordingNow) {
+        if (recordingAsked && recordingNow) sawRecording = true
+    }
+    val progress = when {
+        recordingAsked && recordingNow -> "Recording…"
+        recordingAsked && sawRecording -> "Uploading…"
+        recordingAsked -> "Asking the Pi…"
+        opening -> "Getting the clip…"
+        recordingNow -> "Recording…"
+        else -> null
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            progress ?: (d.lastClip?.time?.let { "Last clip ${clock(it)}" } ?: "No clips yet"),
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = {
+                    scope.launch {
+                        opening = true
+                        val url = vm.latestClipUrl(d)
+                        opening = false
+                        url?.let(onPlayClip)
+                    }
+                },
+                enabled = progress == null,
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Play")
+            }
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        recordingAsked = true
+                        sawRecording = false
+                        val url = vm.recordClip(d)
+                        recordingAsked = false
+                        url?.let(onPlayClip)
+                    }
+                },
+                enabled = progress == null,
+            ) {
+                Icon(Icons.Filled.FiberManualRecord, contentDescription = null, tint = BAD)
+                Spacer(Modifier.width(6.dp))
+                Text("Record 10 s")
+            }
+        }
     }
 }
 
 @Composable
-private fun DeviceCard(d: Device, onClick: () -> Unit) {
+private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> Unit = {}) {
     val valueColor =
         if (d.status == "ok") MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
     Card(
@@ -288,6 +361,7 @@ private fun DeviceCard(d: Device, onClick: () -> Unit) {
                     )
                 }
             }
+            extra()
             Spacer(Modifier.height(4.dp))
             StatusLine(deviceLook(d), statusExtra(d))
         }
@@ -324,9 +398,11 @@ private fun SensorScreen(ui: UiState, id: String, vm: SensorViewModel, onPlayCli
         Message("This sensor isn't reporting any more.")
         return
     }
+    val charts = chartSpecs(d)
     var hoursBack by rememberSaveable(id) { mutableStateOf(24) }
     var history by remember(id) { mutableStateOf<List<HourSummary>?>(null) }
-    LaunchedEffect(id, hoursBack) {
+    LaunchedEffect(id, hoursBack, charts.isEmpty()) {
+        if (charts.isEmpty()) return@LaunchedEffect // the camera: nothing to chart
         history = null
         history = try {
             vm.hourly(id, hoursBack)
@@ -346,24 +422,27 @@ private fun SensorScreen(ui: UiState, id: String, vm: SensorViewModel, onPlayCli
                 LabelValue("Door", doorText(d) + (d.changed["open"]?.let { " since ${clock(it)}" } ?: ""))
             }
             for ((key, value) in shownReadings(d.readings)) LabelValue(readingFormat(key).label, formatReading(key, value))
+            if (isCamera(d)) CameraControls(d, vm, onPlayClip)
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("History", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((hours, label) in RANGES) {
-                    FilterChip(selected = hoursBack == hours, onClick = { hoursBack = hours }, label = { Text(label) })
+        if (charts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("History", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((hours, label) in RANGES) {
+                        FilterChip(selected = hoursBack == hours, onClick = { hoursBack = hours }, label = { Text(label) })
+                    }
+                }
+                val h = history
+                if (h == null) {
+                    CircularProgressIndicator()
+                } else {
+                    for (spec in charts) HourlyChart(h, spec.key, spec.title, spec.scale, spec.range)
                 }
             }
-            val h = history
-            if (h == null) {
-                CircularProgressIndicator()
-            } else {
-                for (spec in chartSpecs(d)) HourlyChart(h, spec.key, spec.title, spec.scale, spec.range)
-            }
         }
 
-        if (isDoor(d)) Clips(vm, onPlayClip)
+        if (isCamera(d)) Clips(vm, onPlayClip)
         BoardSection(d, ui.hub?.boards?.get(d.board))
     }
 }

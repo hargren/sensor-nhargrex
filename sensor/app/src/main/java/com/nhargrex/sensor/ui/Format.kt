@@ -51,9 +51,10 @@ fun iconNamed(name: String?): ImageVector? = when (name) {
     else -> null
 }
 
-fun deviceIcon(d: Device): ImageVector = iconNamed(d.icon) ?: when (d.type) {
-    "climate" -> Icons.Filled.Thermostat
-    "door" -> Icons.Filled.SensorDoor
+fun deviceIcon(d: Device): ImageVector = iconNamed(d.icon) ?: when {
+    d.type == "climate" -> Icons.Filled.Thermostat
+    isDoor(d) -> Icons.Filled.SensorDoor
+    isCamera(d) -> Icons.Filled.Videocam
     else -> Icons.Filled.Sensors
 }
 
@@ -88,13 +89,18 @@ fun formatReading(key: String, value: Double): String {
     }
 }
 
-/** The readings to show, in a sensible order; °C is left out when there is °F. */
+/** The readings to show as numbers, in a sensible order; °C is left out when there is °F, and the
+ *  door's and camera's states are shown in words instead. */
 fun shownReadings(readings: Map<String, Double>): List<Pair<String, Double>> =
-    readings.filterKeys { !(it == "temp_c" && "temp_f" in readings) && it != "open" }
+    readings.filterKeys { !(it == "temp_c" && "temp_f" in readings) && it != "open" && it != "recording" }
         .toList()
         .sortedBy { (k, _) -> ORDER.indexOf(k).let { if (it < 0) ORDER.size else it } }
 
 fun isDoor(d: Device) = "open" in d.readings || d.type == "door"
+
+fun isCamera(d: Device) = d.type == "cam" || d.type == "camera"
+
+fun isRecording(d: Device) = (d.readings["recording"] ?: 0.0) >= 0.5
 
 fun doorText(d: Device): String = when (val open = d.readings["open"]) {
     null -> "—"
