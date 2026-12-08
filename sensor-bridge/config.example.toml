@@ -37,6 +37,10 @@ icon = "thermostat"
 name = "Door"
 icon = "sensor_door"
 
+[devices.garage-cam]
+name = "Camera"
+icon = "videocam"
+
 [devices.basement-climate]
 name = "Climate"
 icon = "thermostat"

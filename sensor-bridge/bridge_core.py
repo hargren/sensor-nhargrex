@@ -34,8 +34,8 @@ REFRESH_MAX_AGE_S = 15  # ignore refresh requests older than this (as the door s
 # 3 = reboot is the door service's job.
 REFRESH_CMDS = (0, 1)
 # Readings that are events rather than measurements: the device document is written whenever one
-# changes (a door opening), not just on status changes and refreshes.
-WRITE_ON_CHANGE = {"open"}
+# changes (a door opening, the camera starting to record), not just on status changes and refreshes.
+WRITE_ON_CHANGE = {"open", "recording"}
 _NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
 

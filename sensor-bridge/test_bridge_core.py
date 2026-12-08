@@ -236,6 +236,14 @@ class Door(BridgeTest):
         writes = later.on_message("home/garage/door/state", b'{"open": 0}', False, T0 + timedelta(hours=2, minutes=1))
         self.assertEqual(self.doc(writes, "devices/garage-door")["changed"], {"open": None})  # when: unknown
 
+    def test_camera_recording_is_written_when_it_starts_and_stops(self):
+        cam = "home/garage/cam/state"
+        self.assertEqual(short(self.feed(cam, '{"recording": 0}', T0)), ["devices/garage-cam"])  # status ok
+        self.assertEqual(self.feed(cam, '{"recording": 0}', T0 + timedelta(minutes=1)), [])
+        d = self.doc(self.feed(cam, '{"recording": 1}', T0 + timedelta(minutes=2)), "devices/garage-cam")
+        self.assertEqual(d["readings"], {"recording": 1.0})
+        self.assertEqual(len(self.feed(cam, '{"recording": 0}', T0 + timedelta(minutes=2, seconds=12))), 1)
+
     def test_temperature_changes_are_not_written(self):
         self.online_with_reading()
         self.assertEqual(self.feed("home/basement/climate/state", reading(70), T0 + timedelta(minutes=1)), [])
