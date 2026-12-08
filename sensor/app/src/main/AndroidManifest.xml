@@ -35,6 +35,11 @@
             android:name="com.google.firebase.messaging.default_notification_color"
             android:resource="@color/purple_700" />
 
+        <!-- The Pi's notifications go on the app's "Door and sensor alerts" channel (Notifications.kt) -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="alerts" />
+
         <service
             android:name=".FCMService"
             android:exported="false">

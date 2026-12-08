@@ -1,9 +1,12 @@
 package com.nhargrex.sensor.data
 
 import android.util.Log
+import com.google.android.gms.tasks.Task
 import com.google.firebase.Firebase
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.firestore
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.storage.FirebaseStorage
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -67,6 +70,16 @@ class SensorRepository {
             .set(mapOf("r_ts" to rTs, "r_cmd" to cmd)).await()
         return rTs
     }
+
+    /** Saves this phone's FCM token to fcmTokens/<uid>, where the Pi looks for it to send
+     *  notifications. Done each time the app starts, as tokens change on reinstall. */
+    suspend fun saveFcmToken(uid: String) {
+        storeFcmToken(uid, FirebaseMessaging.getInstance().token.await()).await()
+    }
+
+    fun storeFcmToken(uid: String, token: String): Task<Void> =
+        db.collection("fcmTokens").document(uid)
+            .set(mapOf("token" to token, "timestamp" to FieldValue.serverTimestamp()))
 
     /** The latest camera clips, newest first. */
     suspend fun clips(uid: String, max: Int = 10): List<Clip> =

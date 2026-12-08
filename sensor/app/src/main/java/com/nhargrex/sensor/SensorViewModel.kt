@@ -1,5 +1,6 @@
 package com.nhargrex.sensor
 
+import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -84,6 +85,14 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         listeners = viewModelScope.launch {
             launch { repo.devices(user.uid).collect { devices -> _ui.update { it.copy(devices = devices) } } }
             launch { repo.hub(user.uid).collect { hub -> _ui.update { it.copy(hub = hub) } } }
+        }
+        // So the Pi's notifications reach this phone (the token changes on reinstall).
+        viewModelScope.launch {
+            try {
+                repo.saveFcmToken(user.uid)
+            } catch (e: Exception) {
+                Log.w("SensorViewModel", "couldn't save the FCM token: $e")
+            }
         }
     }
 
