@@ -1,0 +1,365 @@
+"""Core of sensor-bridge: turns MQTT messages from the ESP32 sensor boards into Firestore writes.
+
+There is no I/O here. The caller passes in each message with the current time and gets back the
+Firestore writes to make, so the write rate can be tested without MQTT or Firestore.
+
+MQTT topics (one board per room, one or more sensors per board):
+  home/<board>/status          "online" or "offline" (the broker sends "offline" as the board's last will)
+  home/<board>/info            JSON about the board: {"mac": ..., "ip": ..., "firmware": ...}
+  home/<board>/<type>/state    JSON reading: {"temp_f": 66.04, "humidity": 41.0, ..., "rssi": -48, "uptime_s": 65}
+  home/<board>/<type>/status   "ok" or "error: <reason>"
+
+Firestore, under sensors/<uid>/:
+  devices/<board>-<type>                           latest reading and status
+  devices/<board>-<type>/hourly/<yyyyMMddHH, UTC>  min/avg/max of each reading over a completed hour
+  hubs/<hub>                                       this Pi and the boards it serves
+
+Write rate: a device document is written only when its status changes, when the app asks for a
+refresh, or when an event reading changes (a door opening); an hourly document once per completed
+hour; the hub document at start and stop, on a refresh, and when a board's status or info changes.
+Readings in between are kept in memory.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+STALE_AFTER = timedelta(minutes=10)  # no reading for this long while the board is online: "stale"
+REFRESH_MAX_AGE_S = 15  # ignore refresh requests older than this (as the door service does)
+# sensorsRefreshRequest r_cmd: 1 = status (what the app sends when it opens), 0 = refresh and notify.
+# 3 = reboot is the door service's job.
+REFRESH_CMDS = (0, 1)
+# Readings that are events rather than measurements: the device document is written whenever one
+# changes (a door opening), not just on status changes and refreshes.
+WRITE_ON_CHANGE = {"open"}
+_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
+
+
+@dataclass
+class Write:
+    """One Firestore document write. merge: False replaces the whole document; a list of field
+    names replaces just those fields and keeps the rest (e.g. settings the app may add later)."""
+
+    path: str
+    data: dict
+    merge: bool | list[str] = False
+
+
+def parse_topic(topic: str) -> tuple[str, str, str | None] | None:
+    """('board_status' | 'board_info', board, None) or ('sensor_state' | 'sensor_status', board, type).
+    None if the topic isn't one of ours or a name isn't lowercase letters, digits and hyphens."""
+    parts = topic.split("/")
+    if len(parts) == 3 and parts[0] == "home" and parts[2] in ("status", "info"):
+        kind, board, typ = "board_" + parts[2], parts[1], None
+    elif len(parts) == 4 and parts[0] == "home" and parts[3] in ("state", "status"):
+        kind, board, typ = "sensor_" + parts[3], parts[1], parts[2]
+    else:
+        return None
+    for name in (board, typ):
+        if name is not None and (len(name) > 32 or not _NAME.match(name)):
+            return None
+    return kind, board, typ
+
+
+def hour_start(t: datetime) -> datetime:
+    return t.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def hour_id(start: datetime) -> str:
+    """Document id of an hourly summary: the UTC hour, so autumn's repeated local hour can't clash."""
+    return start.strftime("%Y%m%d%H")
+
+
+class Hour:
+    """Running min/avg/max of each reading over one UTC hour."""
+
+    def __init__(self, start: datetime):
+        self.start = start
+        self.samples = 0
+        self.stats: dict[str, list] = {}  # name -> [min, max, total, count]
+
+    def add(self, readings: dict[str, float]) -> None:
+        self.samples += 1
+        for name, value in readings.items():
+            s = self.stats.get(name)
+            if s is None:
+                self.stats[name] = [value, value, value, 1]
+            else:
+                s[0], s[1], s[2], s[3] = min(s[0], value), max(s[1], value), s[2] + value, s[3] + 1
+
+    def doc(self) -> dict:
+        return {
+            "start": self.start,
+            "samples": self.samples,
+            "stats": {
+                name: {"min": round(s[0], 2), "avg": round(s[2] / s[3], 2), "max": round(s[1], 2)}
+                for name, s in self.stats.items()
+            },
+        }
+
+    def to_json(self) -> dict:
+        return {"start": self.start.isoformat(), "samples": self.samples, "stats": self.stats}
+
+    @classmethod
+    def from_json(cls, d: dict) -> Hour:
+        hour = cls(datetime.fromisoformat(d["start"]))
+        hour.samples = int(d["samples"])
+        hour.stats = {n: [float(s[0]), float(s[1]), float(s[2]), int(s[3])] for n, s in d["stats"].items()}
+        return hour
+
+
+@dataclass
+class Board:
+    id: str
+    online: bool | None = None  # None until the board's status message arrives
+    since: datetime | None = None  # when it last went online/offline (None if it was already so at start)
+    info: dict = field(default_factory=dict)
+    last_seen: datetime | None = None  # last live (not retained) message
+
+    def doc(self) -> dict:
+        return {"online": self.online, "since": self.since, "info": self.info, "last_seen": self.last_seen}
+
+
+@dataclass
+class Device:
+    id: str
+    board: str
+    type: str
+    name: str
+    location: str
+    readings: dict = field(default_factory=dict)
+    reading_time: datetime | None = None  # when the latest reading was taken
+    rssi: int | None = None
+    last_live: datetime | None = None  # when the bridge last received a live (not retained) reading
+    sensor_ok: bool = True  # from home/<board>/<type>/status
+    sensor_detail: str = ""
+    status: str | None = None  # as last written to Firestore
+    status_detail: str = ""
+    status_since: datetime | None = None
+    hour: Hour | None = None
+
+
+class Bridge:
+    def __init__(self, uid: str, hub_id: str, hub_name: str, started: datetime, devices: dict | None = None):
+        self.base = f"sensors/{uid}"
+        self.hub_id = hub_id
+        self.hub_name = hub_name
+        self.started = started
+        self.overrides = devices or {}  # device id -> {"name": ..., "location": ...} from the config
+        self.boards: dict[str, Board] = {}
+        self.devices: dict[str, Device] = {}
+        self.pending_hours: dict[str, Hour] = {}  # restored from the state file, waiting for their device
+        self.answered: int | float | None = None  # r_ts of the last refresh request answered
+
+    # ----- events in, writes out
+
+    def start(self, now: datetime, system: dict) -> list[Write]:
+        """system: {"services": {...}, "stats": {...}}."""
+        return [self._hub_write(now, boards=False, state="running", **system)]
+
+    def stop(self, now: datetime) -> list[Write]:
+        return [self._hub_write(now, boards=False, state="stopping")]
+
+    def on_message(self, topic: str, payload: bytes, retained: bool, now: datetime) -> list[Write]:
+        """Raises ValueError for a malformed message."""
+        parsed = parse_topic(topic)
+        if parsed is None:
+            raise ValueError("not a sensor topic")
+        kind, board_id, typ = parsed
+        text = payload.decode("utf-8", "replace").strip()
+        board = self.boards.setdefault(board_id, Board(board_id))
+        writes: list[Write] = []
+
+        if kind == "board_status":
+            online = {"online": True, "offline": False}.get(text)
+            if online is None:
+                raise ValueError(f"status {text!r} is not online/offline")
+            if not retained:
+                board.last_seen = now
+            if online != board.online:
+                board.online, board.since = online, (None if retained else now)
+                writes.append(self._hub_write(now))
+                for d in self.devices.values():
+                    if d.board == board_id:
+                        writes += self._update_status(d, now)
+
+        elif kind == "board_info":
+            info = json.loads(text)
+            if not isinstance(info, dict):
+                raise ValueError("info is not a JSON object")
+            if info != board.info:
+                board.info = info
+                writes.append(self._hub_write(now))
+
+        elif kind == "sensor_status":
+            d = self._device(board_id, typ)
+            d.sensor_ok = text == "ok"
+            d.sensor_detail = "" if d.sensor_ok else text.removeprefix("error:").strip()
+            writes += self._update_status(d, now)
+
+        else:  # sensor_state
+            msg = json.loads(text)
+            if not isinstance(msg, dict):
+                raise ValueError("state is not a JSON object")
+            readings = {
+                k: float(v)
+                for k, v in msg.items()
+                if k not in _META and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            }
+            if not readings:
+                raise ValueError("state has no readings")
+            d = self._device(board_id, typ)
+            changed = any(k in d.readings and d.readings[k] != v for k, v in readings.items() if k in WRITE_ON_CHANGE)
+            d.readings = readings
+            ts = msg.get("ts")
+            if isinstance(ts, (int, float)) and ts > 1.6e9:  # the board's own clock, once it has one
+                d.reading_time = datetime.fromtimestamp(ts, timezone.utc)
+            else:
+                d.reading_time = None if retained else now  # a retained reading's age is unknown
+            if isinstance(msg.get("rssi"), int):
+                d.rssi = msg["rssi"]
+            if not retained:  # a retained message is an old reading replayed by the broker
+                d.last_live = board.last_seen = now
+                writes += self._add_to_hour(d, readings, now)
+            status_writes = self._update_status(d, now)
+            if not status_writes and changed and not retained and d.status is not None:
+                status_writes = [self._device_write(d, now)]  # e.g. the door opened
+            writes += status_writes
+
+        return writes
+
+    def tick(self, now: datetime) -> list[Write]:
+        """Call every 30 s or so: writes completed hours and notices readings that have stopped."""
+        writes: list[Write] = []
+        start = hour_start(now)
+        for dev_id in [i for i, h in self.pending_hours.items() if h.start < start]:
+            writes += self._flush_hour(dev_id, self.pending_hours.pop(dev_id))
+        for d in self.devices.values():
+            if d.hour is not None and d.hour.start < start:
+                writes += self._flush_hour(d.id, d.hour)
+                d.hour = None
+            writes += self._update_status(d, now)
+        return writes
+
+    def wants_refresh(self, r_ts, r_cmd, now: datetime) -> bool:
+        """Whether a sensorsRefreshRequest document is a new refresh request to answer."""
+        if r_cmd not in REFRESH_CMDS or isinstance(r_ts, bool) or not isinstance(r_ts, (int, float)):
+            return False
+        age = now.timestamp() - r_ts
+        return -60 <= age <= REFRESH_MAX_AGE_S and r_ts != self.answered
+
+    def on_refresh(self, r_ts, now: datetime, system: Callable[[], dict]) -> list[Write]:
+        """Answer a refresh request: the hub document echoes r_ts, so the app knows the bridge is
+        alive, and every device document gets its latest reading."""
+        self.answered = r_ts
+        writes = [self._hub_write(now, answered=r_ts, state="running", **system())]
+        for d in self.devices.values():
+            status, detail = self._status(d, now)
+            if status is None:
+                continue  # just started and no live reading yet: leave Firestore as it is
+            if status != d.status:
+                d.status_since = now
+            d.status, d.status_detail = status, detail
+            writes.append(self._device_write(d, now))
+        return writes
+
+    # ----- state kept across restarts (the Pi reboots daily at 07:05)
+
+    def save_state(self) -> dict:
+        hours = {i: h.to_json() for i, h in self.pending_hours.items()}
+        hours.update({d.id: d.hour.to_json() for d in self.devices.values() if d.hour is not None})
+        return {"version": 1, "hours": hours}
+
+    def load_state(self, state: dict, now: datetime) -> list[Write]:
+        """Restores hours in progress; an hour that ended while the bridge was stopped is written now."""
+        writes: list[Write] = []
+        start = hour_start(now)
+        for dev_id, saved in state.get("hours", {}).items():
+            hour = Hour.from_json(saved)
+            if hour.start < start:
+                writes += self._flush_hour(dev_id, hour)
+            else:
+                self.pending_hours[dev_id] = hour
+        return writes
+
+    # ----- internals
+
+    def _device(self, board_id: str, typ: str) -> Device:
+        dev_id = f"{board_id}-{typ}"
+        d = self.devices.get(dev_id)
+        if d is None:
+            o = self.overrides.get(dev_id, {})
+            d = Device(
+                dev_id,
+                board_id,
+                typ,
+                name=o.get("name") or f"{board_id.replace('-', ' ').capitalize()} {typ.replace('-', ' ')}",
+                location=o.get("location") or board_id,
+            )
+            d.hour = self.pending_hours.pop(dev_id, None)
+            self.devices[dev_id] = d
+        return d
+
+    def _status(self, d: Device, now: datetime) -> tuple[str | None, str]:
+        board = self.boards.get(d.board)
+        if board is not None and board.online is False:
+            return "board_offline", f"board '{d.board}' is offline"
+        if not d.sensor_ok:
+            return "sensor_error", d.sensor_detail
+        if now - (d.last_live or self.started) > STALE_AFTER:
+            return "stale", f"no reading for over {int(STALE_AFTER.total_seconds() // 60)} minutes"
+        if d.last_live is None:
+            return None, ""  # just started: wait for a live reading or the stale timeout
+        return "ok", ""
+
+    def _update_status(self, d: Device, now: datetime) -> list[Write]:
+        status, detail = self._status(d, now)
+        if status is None or status == d.status:
+            return []
+        d.status, d.status_detail, d.status_since = status, detail, now
+        return [self._device_write(d, now)]
+
+    def _add_to_hour(self, d: Device, readings: dict, now: datetime) -> list[Write]:
+        writes: list[Write] = []
+        start = hour_start(now)
+        if d.hour is not None and d.hour.start != start:
+            writes += self._flush_hour(d.id, d.hour)
+            d.hour = None
+        if d.hour is None:
+            d.hour = Hour(start)
+        d.hour.add(readings)
+        return writes
+
+    def _flush_hour(self, dev_id: str, hour: Hour) -> list[Write]:
+        if hour.samples == 0:
+            return []
+        return [Write(f"{self.base}/devices/{dev_id}/hourly/{hour_id(hour.start)}", hour.doc())]
+
+    def _device_write(self, d: Device, now: datetime) -> Write:
+        data = {
+            "name": d.name,
+            "location": d.location,
+            "type": d.type,
+            "board": d.board,
+            "hub": self.hub_id,
+            "online": d.status == "ok",
+            "status": d.status,
+            "status_detail": d.status_detail,
+            "status_since": d.status_since,
+            "readings": d.readings,
+            "reading_time": d.reading_time,
+            "rssi": d.rssi,
+            "updated": now,
+        }
+        return Write(f"{self.base}/devices/{d.id}", data, merge=sorted(data))
+
+    def _hub_write(self, now: datetime, boards: bool = True, **extra) -> Write:
+        data = {"name": self.hub_name, "started": self.started, "last_seen": now, **extra}
+        if boards:  # left out at start, so the last known boards stay until their messages arrive
+            data["boards"] = {b.id: b.doc() for b in self.boards.values()}
+        return Write(f"{self.base}/hubs/{self.hub_id}", data, merge=sorted(data))

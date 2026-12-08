@@ -1,0 +1,87 @@
+# sensor-bridge
+
+Runs on the Raspberry Pi. It takes the readings the ESP32 sensor boards send to the Pi's
+Mosquitto broker (every 60 s) and keeps Firestore up to date, writing as little as possible so the
+project stays inside Firestore's free allowance. Alerts (FCM) come later.
+
+## MQTT topics
+
+One board per room, one or more sensors per board. The board's MQTT account may only publish under
+`home/<board>/`. Today: the basement ESP32 (`basement-climate`), and the door service on this Pi
+acting as the `garage` board (`garage-climate` from its DHT22, `garage-door` with
+`{"open": 0|1}`).
+
+| Topic | Payload | Retained |
+|---|---|---|
+| `home/<board>/status` | `online`, or `offline` (the broker's last will for the board) | yes |
+| `home/<board>/info` | `{"mac": "...", "ip": "...", "firmware": "...", "chip": "..."}` | yes |
+| `home/<board>/<type>/state` | `{"temp_c": 18.9, "temp_f": 66.0, "humidity": 41.0, "pressure_hpa": 949.9, "rssi": -48, "uptime_s": 65}` | yes |
+| `home/<board>/<type>/status` | `ok`, or `error: <reason>` | yes |
+
+Board and type names are lowercase letters, digits and hyphens. A state message's numbers become
+the device's readings, except `rssi`, `uptime_s` and `ts` (the reading's time in Unix seconds, once
+the firmware has a clock).
+
+## Firestore
+
+Everything is under `sensors/<uid>/`, where `<uid>` is the owner's Firebase uid.
+
+| Document | Holds | Written |
+|---|---|---|
+| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
+| `devices/<id>/hourly/<yyyyMMddHH>` (UTC hour) | `start`, `samples`, `stats: {reading: {min, avg, max}}` | once, when the hour is over |
+| `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `boards: {<board>: {online, since, info, last_seen}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes |
+
+For a door, the hourly average of `open` is the fraction of the hour it was open. A sensor is
+`stale` when no reading has arrived for 10 minutes while its board is online. The
+bridge writes only the fields it owns, so fields the app may add later (such as `settings`) are kept.
+
+About 30-40 writes a day per device: 24 hourly summaries plus refreshes and status changes. (The
+free allowance is 20,000 writes a day.)
+
+**Refresh.** When the app opens it writes `sensorsRefreshRequest/<uid>` (`r_ts`, `r_cmd: 1`), which
+the door service already answers. The bridge answers too: it writes the latest reading and status
+to every device document and sets `hubs/<hub>.answered` to the request's `r_ts`, so the app can tell
+the bridge (and so the Pi) is alive. Requests more than 15 s old and `r_cmd: 3` (reboot, the door
+service's job) are ignored.
+
+**Restarts.** The hours in progress are saved in `~/.local/state/sensor-bridge/state.json` every
+10 minutes and on stop, so the daily 07:05 reboot doesn't cut an hour short; an hour that ended
+while the bridge was stopped is written when it starts again.
+
+## Files
+
+| File | |
+|---|---|
+| `bridge_core.py` | what to write and when (no I/O, so it can be tested) |
+| `sensor_bridge.py` | the service: MQTT, Firestore, the refresh listener |
+| `test_bridge_core.py` | tests, above all of the write rate: `python -m unittest -v` |
+| `mock_esp32.sh` | pretends to be a board, for testing without hardware |
+| `config.example.toml` | settings; copy to `~/.config/sensor-bridge/config.toml` |
+| `sensor-bridge.service` | systemd unit |
+
+## Install on the Pi
+
+```
+cd ~/sensor-nhargrex && git pull
+python3 -m venv ~/.venvs/sensor-bridge
+~/.venvs/sensor-bridge/bin/pip install -r sensor-bridge/requirements.txt
+mkdir -p ~/.config/sensor-bridge && cp sensor-bridge/config.example.toml ~/.config/sensor-bridge/config.toml
+sudo cp sensor-bridge/sensor-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now sensor-bridge
+journalctl -u sensor-bridge -f
+```
+
+It uses the door service's `/etc/sensor-nhargrex/vars` (`GOOGLE_APPLICATION_CREDENTIALS`,
+`GOOGLE_USER_ID`) and the read-only `bridge` MQTT account in `~/.config/mqtt/bridge.env`. Python runs
+with `-E` so the `PYTHONPATH` in that vars file (the door service's libraries) doesn't apply.
+
+## Testing without hardware
+
+```
+set -a; . /etc/sensor-nhargrex/vars; set +a
+./mock_esp32.sh basement 20 &                                   # a fake basement board
+~/.venvs/sensor-bridge/bin/python -E sensor_bridge.py --dry-run  # logs the writes instead of making them
+```
+
+Stopping the mock publishes `offline`, as the broker would for a real board.

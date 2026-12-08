@@ -1,0 +1,259 @@
+"""Tests for bridge_core, above all the Firestore write rate. Run: python -m unittest -v"""
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from bridge_core import STALE_AFTER, Bridge, parse_topic
+
+T0 = datetime(2026, 12, 15, 9, 0, 30, tzinfo=timezone.utc)
+SYSTEM = {"services": {"mosquitto": "active"}, "stats": {"uptime_s": 1}}
+
+
+def reading(temp_f=66.0, humidity=41.0, **extra):
+    msg = {"temp_c": round((temp_f - 32) * 5 / 9, 2), "temp_f": temp_f, "humidity": humidity,
+           "pressure_hpa": 949.9, "rssi": -48, "uptime_s": 65, **extra}
+    return json.dumps(msg)
+
+
+def short(writes):
+    """Write paths without the sensors/<uid>/ prefix."""
+    return [w.path.split("/", 2)[2] for w in writes]
+
+
+class ParseTopic(unittest.TestCase):
+    def test_ours(self):
+        self.assertEqual(parse_topic("home/basement/status"), ("board_status", "basement", None))
+        self.assertEqual(parse_topic("home/basement/info"), ("board_info", "basement", None))
+        self.assertEqual(parse_topic("home/basement/climate/state"), ("sensor_state", "basement", "climate"))
+        self.assertEqual(parse_topic("home/basement-sump/water-flow/status"),
+                         ("sensor_status", "basement-sump", "water-flow"))
+
+    def test_not_ours(self):
+        for topic in ["home/basement/state",  # the old firmware's topic
+                      "home/Basement/climate/state", "home/basement/climate/other", "away/basement/status",
+                      "home//climate/state", "home/a_b/climate/state", "home/-a/climate/state",
+                      "home/basement/climate/state/x", "home/" + "x" * 33 + "/status"]:
+            self.assertIsNone(parse_topic(topic), topic)
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.b = Bridge("uid1", "pi", "Raspberry Pi", T0)
+
+    def feed(self, topic, payload, now, retained=False):
+        return self.b.on_message(topic, payload.encode(), retained, now)
+
+    def doc(self, writes, path):
+        found = [w for w in writes if w.path == f"sensors/uid1/{path}"]
+        self.assertEqual(len(found), 1, f"expected one write to {path}, got {short(writes)}")
+        return found[0].data
+
+    def online_with_reading(self, now=T0):
+        writes = self.feed("home/basement/status", "online", now, retained=True)
+        writes += self.feed("home/basement/climate/state", reading(), now)
+        return writes
+
+
+class WriteRate(BridgeTest):
+    def test_three_hours_of_readings_every_minute(self):
+        writes = self.b.start(T0, SYSTEM)
+        writes += self.feed("home/basement/info", '{"mac": "aa"}', T0, retained=True)
+        writes += self.feed("home/basement/status", "online", T0, retained=True)
+        writes += self.feed("home/basement/climate/status", "ok", T0, retained=True)
+        writes += self.feed("home/basement/climate/state", reading(70), T0, retained=True)
+        for i in range(180):
+            now = T0 + timedelta(minutes=i, seconds=5)  # 09:00:35 .. 11:59:35
+            writes += self.feed("home/basement/climate/state", reading(66 + i % 3), now)
+            writes += self.b.tick(now + timedelta(seconds=30))
+        paths = short(writes)
+        self.assertEqual(paths.count("hubs/pi"), 3)  # start, board info, board online
+        self.assertEqual(paths.count("devices/basement-climate"), 1)  # status became "ok", once
+        self.assertEqual([p for p in paths if "/hourly/" in p], [
+            "devices/basement-climate/hourly/2026121509",
+            "devices/basement-climate/hourly/2026121510",
+            "devices/basement-climate/hourly/2026121511",
+        ])
+        self.assertEqual(len(writes), 7)
+
+        hour = self.doc(writes, "devices/basement-climate/hourly/2026121509")
+        self.assertEqual(hour["samples"], 60)  # the retained 70 °F replay is not counted
+        self.assertEqual(hour["start"], datetime(2026, 12, 15, 9, tzinfo=timezone.utc))
+        self.assertEqual(hour["stats"]["temp_f"], {"min": 66.0, "avg": 67.0, "max": 68.0})
+        self.assertNotIn("rssi", hour["stats"])
+        self.assertNotIn("uptime_s", hour["stats"])
+
+    def test_nothing_written_for_a_retained_reading_alone(self):
+        writes = self.feed("home/basement/status", "online", T0, retained=True)
+        writes += self.feed("home/basement/climate/state", reading(), T0, retained=True)
+        writes += self.b.tick(T0 + timedelta(minutes=5))
+        self.assertEqual(short(writes), ["hubs/pi"])  # board online; the device waits for a live reading
+
+    def test_start_leaves_the_boards_alone(self):
+        data = self.b.start(T0, SYSTEM)[0].data
+        self.assertNotIn("boards", data)
+        self.assertEqual(data["state"], "running")
+        self.assertEqual(data["services"], {"mosquitto": "active"})
+
+
+class Status(BridgeTest):
+    def test_device_document(self):
+        self.b.overrides = {"basement-climate": {"name": "Basement"}}
+        d = self.doc(self.online_with_reading(), "devices/basement-climate")
+        self.assertEqual(d["name"], "Basement")
+        self.assertEqual(d["location"], "basement")
+        self.assertEqual((d["type"], d["board"], d["hub"]), ("climate", "basement", "pi"))
+        self.assertEqual((d["online"], d["status"]), (True, "ok"))
+        self.assertEqual(d["readings"], {"temp_c": 18.89, "temp_f": 66.0, "humidity": 41.0, "pressure_hpa": 949.9})
+        self.assertEqual(d["rssi"], -48)
+        self.assertEqual(d["reading_time"], T0)
+
+    def test_default_name(self):
+        writes = self.feed("home/basement-sump/water-flow/state", '{"flow_lpm": 0}', T0)
+        self.assertEqual(self.doc(writes, "devices/basement-sump-water-flow")["name"], "Basement sump water flow")
+
+    def test_board_time_is_used_when_sent(self):
+        writes = self.feed("home/basement/climate/state", reading(ts=1_797_000_000), T0)
+        self.assertEqual(self.doc(writes, "devices/basement-climate")["reading_time"],
+                         datetime.fromtimestamp(1_797_000_000, timezone.utc))
+
+    def test_stale_then_back(self):
+        self.online_with_reading()
+        self.assertEqual(self.b.tick(T0 + STALE_AFTER), [])
+        writes = self.b.tick(T0 + STALE_AFTER + timedelta(seconds=30))
+        d = self.doc(writes, "devices/basement-climate")
+        self.assertEqual((d["online"], d["status"]), (False, "stale"))
+        self.assertEqual(self.b.tick(T0 + STALE_AFTER + timedelta(minutes=5)), [])  # once, not every tick
+        d = self.doc(self.feed("home/basement/climate/state", reading(), T0 + timedelta(minutes=20)),
+                     "devices/basement-climate")
+        self.assertEqual(d["status"], "ok")
+
+    def test_stale_when_no_live_reading_after_start(self):
+        self.feed("home/basement/climate/state", reading(), T0, retained=True)
+        d = self.doc(self.b.tick(T0 + STALE_AFTER + timedelta(seconds=30)), "devices/basement-climate")
+        self.assertEqual(d["status"], "stale")
+
+    def test_board_offline_and_back(self):
+        self.online_with_reading()
+        writes = self.feed("home/basement/status", "offline", T0 + timedelta(minutes=1))
+        self.assertEqual(sorted(short(writes)), ["devices/basement-climate", "hubs/pi"])
+        self.assertEqual(self.doc(writes, "devices/basement-climate")["status"], "board_offline")
+        board = self.doc(writes, "hubs/pi")["boards"]["basement"]
+        self.assertEqual((board["online"], board["since"]), (False, T0 + timedelta(minutes=1)))
+        writes = self.feed("home/basement/status", "online", T0 + timedelta(minutes=2))
+        writes += self.feed("home/basement/climate/state", reading(), T0 + timedelta(minutes=2))
+        self.assertEqual(self.doc(writes, "devices/basement-climate")["status"], "ok")
+
+    def test_sensor_error(self):
+        self.online_with_reading()
+        d = self.doc(self.feed("home/basement/climate/status", "error: BME280 not found", T0),
+                     "devices/basement-climate")
+        self.assertEqual((d["online"], d["status"], d["status_detail"]), (False, "sensor_error", "BME280 not found"))
+
+    def test_board_info_written_only_when_it_changes(self):
+        self.assertEqual(len(self.feed("home/basement/info", '{"mac": "aa"}', T0)), 1)
+        self.assertEqual(self.feed("home/basement/info", '{"mac": "aa"}', T0), [])
+        self.assertEqual(len(self.feed("home/basement/info", '{"mac": "bb"}', T0)), 1)  # board replaced
+
+    def test_bad_messages(self):
+        for topic, payload in [("home/basement/climate/state", "not json"),
+                               ("home/basement/climate/state", "[1, 2]"),
+                               ("home/basement/climate/state", '{"rssi": -40, "ok": true}'),
+                               ("home/basement/status", "maybe"),
+                               ("home/basement/info", '"text"'),
+                               ("home/basement/state", reading())]:
+            with self.assertRaises(ValueError, msg=f"{topic} {payload}"):
+                self.feed(topic, payload, T0)
+
+
+class Door(BridgeTest):
+    def door(self, open_, now, retained=False):
+        return self.feed("home/garage/door/state", f'{{"open": {open_}}}', now, retained)
+
+    def test_written_on_every_change_and_only_then(self):
+        writes = self.feed("home/garage/status", "online", T0, retained=True)
+        writes += self.door(0, T0)
+        self.assertEqual(short(writes), ["hubs/pi", "devices/garage-door"])  # first live reading: status ok
+        for i in range(1, 5):  # once a minute, unchanged
+            self.assertEqual(self.door(0, T0 + timedelta(minutes=i)), [])
+        d = self.doc(self.door(1, T0 + timedelta(minutes=5, seconds=3)), "devices/garage-door")  # opened
+        self.assertEqual((d["readings"], d["status"], d["online"]), ({"open": 1.0}, "ok", True))
+        self.assertEqual(self.door(1, T0 + timedelta(minutes=6)), [])
+        self.assertEqual(len(self.door(0, T0 + timedelta(minutes=6, seconds=20))), 1)  # closed
+
+    def test_a_replayed_retained_message_is_not_a_change(self):
+        self.door(0, T0)
+        self.assertEqual(self.door(1, T0 + timedelta(minutes=1), retained=True), [])
+
+    def test_hourly_average_is_the_fraction_open(self):
+        for i in range(60):
+            self.door(1 if 20 <= i < 35 else 0, T0 + timedelta(minutes=i))
+        hour = self.doc(self.b.tick(T0 + timedelta(hours=1)), "devices/garage-door/hourly/2026121509")
+        self.assertEqual(hour["stats"]["open"], {"min": 0.0, "avg": 0.25, "max": 1.0})
+
+    def test_temperature_changes_are_not_written(self):
+        self.online_with_reading()
+        self.assertEqual(self.feed("home/basement/climate/state", reading(70), T0 + timedelta(minutes=1)), [])
+
+
+class Refresh(BridgeTest):
+    def test_answer(self):
+        self.online_with_reading()
+        now = T0 + timedelta(minutes=3)
+        r_ts = int(now.timestamp()) - 2
+        self.assertTrue(self.b.wants_refresh(r_ts, 1, now))
+        writes = self.b.on_refresh(r_ts, now, lambda: SYSTEM)
+        self.assertEqual(sorted(short(writes)), ["devices/basement-climate", "hubs/pi"])
+        hub = self.doc(writes, "hubs/pi")
+        self.assertEqual((hub["answered"], hub["last_seen"], hub["state"]), (r_ts, now, "running"))
+        self.assertTrue(hub["boards"]["basement"]["online"])
+        self.assertFalse(self.b.wants_refresh(r_ts, 1, now))  # already answered
+        self.assertTrue(self.b.wants_refresh(r_ts + 1, 0, now))  # r_cmd 0: refresh and notify
+
+    def test_ignored(self):
+        now = T0
+        r_ts = int(now.timestamp())
+        self.assertFalse(self.b.wants_refresh(r_ts, 3, now))  # reboot: the door service's job
+        self.assertFalse(self.b.wants_refresh(r_ts - 20, 1, now))  # too old (e.g. left over at start)
+        self.assertFalse(self.b.wants_refresh(None, 1, now))
+        self.assertFalse(self.b.wants_refresh(True, 1, now))
+
+    def test_device_without_live_reading_is_left_alone(self):
+        self.feed("home/basement/climate/state", reading(), T0, retained=True)
+        self.assertEqual(short(self.b.on_refresh(int(T0.timestamp()), T0, lambda: SYSTEM)), ["hubs/pi"])
+
+
+class SavedState(BridgeTest):
+    def readings(self, bridge, start, minutes):
+        writes = []
+        for i in range(minutes):
+            writes += bridge.on_message("home/basement/climate/state", reading(66).encode(), False,
+                                        start + timedelta(minutes=i))
+        return writes
+
+    def test_restart_within_the_hour_keeps_its_samples(self):
+        self.readings(self.b, T0, 10)  # 09:00 .. 09:09
+        state = json.loads(json.dumps(self.b.save_state()))
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=12))
+        self.assertEqual(later.load_state(state, T0 + timedelta(minutes=12)), [])
+        self.readings(later, T0 + timedelta(minutes=15), 20)  # 09:15 .. 09:34
+        writes = later.tick(T0 + timedelta(hours=1))
+        self.assertEqual(self.doc(writes, "devices/basement-climate/hourly/2026121509")["samples"], 30)
+
+    def test_hour_that_ended_while_stopped_is_written_at_start(self):
+        self.readings(self.b, T0, 10)
+        state = json.loads(json.dumps(self.b.save_state()))
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(hours=1))
+        writes = later.load_state(state, T0 + timedelta(hours=1))
+        self.assertEqual(self.doc(writes, "devices/basement-climate/hourly/2026121509")["samples"], 10)
+
+    def test_restored_hour_of_a_device_that_never_returns(self):
+        self.readings(self.b, T0, 5)
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=10))
+        later.load_state(self.b.save_state(), T0 + timedelta(minutes=10))
+        self.assertEqual(later.tick(T0 + timedelta(minutes=30)), [])
+        writes = later.tick(T0 + timedelta(hours=1))
+        self.assertEqual(self.doc(writes, "devices/basement-climate/hourly/2026121509")["samples"], 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

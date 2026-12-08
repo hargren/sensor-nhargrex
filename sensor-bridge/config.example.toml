@@ -1,0 +1,21 @@
+# sensor-bridge settings: copy to ~/.config/sensor-bridge/config.toml on the Pi.
+# Everything is optional; these are the defaults.
+
+# Whose sensors these are: the Firebase uid. Default: GOOGLE_USER_ID from /etc/sensor-nhargrex/vars.
+# uid = ""
+
+# This Pi's document: sensors/<uid>/hubs/<hub_id>
+hub_id = "pi"
+hub_name = "Raspberry Pi"
+
+mqtt_host = "localhost"
+mqtt_port = 1883
+mqtt_env = "~/.config/mqtt/bridge.env"  # MQTT_USER / MQTT_PASS of the read-only "bridge" account
+
+# Reported in the hub document when the app asks for a refresh.
+services = ["mosquitto", "sensor-nhargrex", "sensor-bridge"]
+
+# Display name and location per device (default: from the board and type, e.g. "Basement climate").
+[devices.basement-climate]
+name = "Basement"
+location = "basement"
