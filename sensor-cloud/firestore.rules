@@ -1,14 +1,29 @@
 rules_version = '2';
 
+// Each signed-in user can read and write only the documents named after their own uid.
+// The Raspberry Pi services use the Admin SDK, which these rules don't apply to.
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /fcmTokens/{userId} {
-      allow read, update, delete: if request.auth != null && request.auth.uid == userId;
-      allow create: if request.auth != null;
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
     }
+
+    // The phone's FCM token, read by the Pi to send notifications.
+    match /fcmTokens/{userId} {
+      allow read, create, update, delete: if isOwner(userId);
+    }
+    // Door state, temperature and humidity, written by the Pi.
     match /sensors/{userId} {
-      allow read, update, delete: if request.auth != null && request.auth.uid == userId;
-      allow create: if request.auth != null;
+      allow read, create, update, delete: if isOwner(userId);
+    }
+    // Devices, hubs and their history (sensors/<uid>/devices/..., hubs/...), written by the Pi's
+    // sensor-bridge; the app only reads them.
+    match /sensors/{userId}/{path=**} {
+      allow read: if isOwner(userId);
+    }
+    // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 3 reboot).
+    match /sensorsRefreshRequest/{userId} {
+      allow read, create, update, delete: if isOwner(userId);
     }
   }
 }
