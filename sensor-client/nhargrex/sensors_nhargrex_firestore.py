@@ -21,7 +21,10 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
+import threading
 import firebase_admin
 import requests
 import google.auth.transport.requests
@@ -45,6 +48,12 @@ BASE_URL = 'https://fcm.googleapis.com'
 FCM_ENDPOINT = 'v1/projects/' + PROJECT_ID + '/messages:send'
 FCM_URL = BASE_URL + '/' + FCM_ENDPOINT
 SCOPES = ['https://www.googleapis.com/auth/firebase.messaging']
+
+# Only one recording at a time: a door-opening clip waits for a clip the app asked for, and vice versa.
+_CAMERA_LOCK = threading.Lock()
+# The camera's device document (sensors/<user>/devices/garage-cam, kept by sensor-bridge); its
+# last_clip field says which clip is newest, and answers the app's "record a clip" request.
+CAMERA_DEVICE = "garage-cam"
 
 PUBSUB_TOPIC_ID = "sensor-data" # Replace with your desired Pub/Sub topic name
 PUBSUB_PUBLISHER = pubsub_v1.PublisherClient()
@@ -116,22 +125,39 @@ def _ensure_firebase_app():
             # Raise a clear error so callers see the root cause instead of a later ValueError
             raise RuntimeError("Failed to initialize Firebase app") from init_exc
 
+def _upload_video(user, filename):
+    """Uploads a clip to Storage as videos/<user>/<file name>; raises if it fails."""
+    app = _ensure_firebase_app()
+    bucket = storage.bucket(app=app)
+    logging.info(f"Uploading video {os.path.basename(filename)!r} to Storage bucket {bucket.name!r} for user {user!r}")
+    blob = bucket.blob(f'videos/{user}/{os.path.basename(filename)}')
+
+    # Ensure correct content-type so browsers / console can download properly
+    blob.upload_from_filename(filename, content_type='video/mp4')
+
+    # Reload metadata and log useful fields
+    blob.reload()
+    logging.info("Upload complete: %r -> gs://%s/%s (size=%s content_type=%s)",
+                 filename, bucket.name, blob.name, blob.size, blob.content_type)
+
 def _firestore_upload_video_to_storage(user, filename):
+    """Uploads a door-opening clip; returns whether it worked (a failure is logged, not raised)."""
     try:
-        app = _ensure_firebase_app()
-        bucket = storage.bucket(app=app)
-        logging.info(f"Uploading video {os.path.basename(filename)!r} to Storage bucket {bucket.name!r} for user {user!r}")
-        blob = bucket.blob(f'videos/{user}/{os.path.basename(filename)}')
-
-        # Ensure correct content-type so browsers / console can download properly
-        blob.upload_from_filename(filename, content_type='video/mp4')
-
-        # Reload metadata and log useful fields
-        blob.reload()
-        logging.info("Upload complete: %r -> gs://%s/%s (size=%s content_type=%s)",
-                     filename, bucket.name, blob.name, blob.size, blob.content_type)
+        _upload_video(user, filename)
+        return True
     except Exception:
         logging.exception("Failed to upload video to Storage")
+        return False
+
+def _note_last_clip(user, name, request_ts=None, error=None):
+    """Records the newest clip (or why one failed) in the camera's device document. request_ts is the
+    app's request (r_ts) the clip answers, None for a door-opening clip."""
+    clip = {"name": name, "time": firestore.SERVER_TIMESTAMP, "request": request_ts}
+    if error is not None:
+        clip["error"] = error
+    db = firestore.client()
+    db.collection("sensors").document(user).collection("devices").document(CAMERA_DEVICE) \
+        .set({"last_clip": clip}, merge=True)
 
 def _firestore_add_data(state, user, temp_f=None, humidity=None):
     db = firestore.client()
@@ -214,9 +240,12 @@ def _capture_video(filename_base, capture_time):
     out_mp4 = filename_base + ".mp4"
 
     try:
-        picam2 = Picamera2()
-        picam2.start_and_record_video(tmp_h264, duration=capture_time)
-        picam2.close()
+        with _CAMERA_LOCK:
+            picam2 = Picamera2()
+            try:
+                picam2.start_and_record_video(tmp_h264, duration=capture_time)
+            finally:
+                picam2.close()
     except Exception:
         logging.exception("Failed to capture video with Picamera2")
         try:
@@ -249,6 +278,36 @@ def _capture_video(filename_base, capture_time):
             logging.exception("Failed to remove tmp file %r", tmp_h264)
 
     return out_mp4
+
+#
+# Record-a-clip entry point (the app's request, r_cmd 2)
+# -- record_clip(user, request_ts, seconds)
+# -- records a clip, uploads it next to the door-opening clips (videos/<user>/security-*.mp4) and
+#    notes it in sensors/<user>/devices/garage-cam.last_clip with request = request_ts, which tells
+#    the app it's ready; on failure last_clip gets the request and an error instead.
+# -- returns the clip's name; raises if it failed
+def record_clip(user, request_ts, seconds=10):
+    logging.info(f"record_clip called: request={request_ts!r}, seconds={seconds!r}")
+    _validate_user(user)
+    _ensure_firebase_app()
+    # A folder of its own, so the door path's clean-up of /tmp can't remove this clip mid-upload.
+    workdir = tempfile.mkdtemp(prefix="clip-")
+    name = None
+    try:
+        name = f"security-{time.strftime('%Y%m%d-%H%M%S')}.mp4"
+        mp4 = _capture_video(os.path.join(workdir, name[:-len(".mp4")]), capture_time=seconds)
+        _upload_video(user, mp4)
+        _note_last_clip(user, name, request_ts)
+        return name
+    except Exception as e:
+        logging.exception("record_clip failed")
+        try:
+            _note_last_clip(user, name, request_ts, error=str(e) or e.__class__.__name__)
+        except Exception:
+            logging.exception("record_clip: couldn't report the failure")
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 #
 # Send notification entry point
@@ -294,7 +353,8 @@ def update_state_and_notify_user(user, state, temp_f=None, humidity=None, force_
               logging.info(f"Captured video to {filename_mp4!r}")
 
               try:
-                  _firestore_upload_video_to_storage(user, filename_mp4)
+                  if _firestore_upload_video_to_storage(user, filename_mp4):
+                      _note_last_clip(user, os.path.basename(filename_mp4))
               except Exception:
                   logging.exception("Video upload failed (continuing)")
             if (force_notify is not None and force_notify == True):

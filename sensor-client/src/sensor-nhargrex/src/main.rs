@@ -71,6 +71,7 @@ const REFRESH_REQUEST_TIMEWINDOW_SECONDS : i64 = -15;
 const DHT22_TEMP_WARNING_F : f32 = 36.0;
 const UPDATE_TEMP_HUMIDITY_FREQUENCY_SECONDS: u64 = 1 * 60; // 1 minute
 const DHT22_ERROR_AFTER: u32 = 10; // failed reads in a row (a few minutes) before MQTT reports the DHT22 as failing
+const CLIP_SECONDS: u32 = 10; // length of a clip recorded for the app's Record button
 
 // Main
 #[tokio::main]
@@ -111,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mqtt = mqtt::Mqtt::start();
     let mqtt_for_door = mqtt.clone();
     let mqtt_for_monitor = mqtt.clone();
+    let mqtt_for_cam = mqtt.clone();
 
     // initialize firestore
     let project_id = config_env_var("GOOGLE_PROJECT_ID")?.to_string();
@@ -296,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let door_pin = sensor_pin_for_command.clone();
             let temp_pin = sensor_primary_temp_pin_for_command.clone();
             let v_user = command_user.clone();
+            let cam = mqtt_for_cam.clone();
             async move {
                 log::info!("Firestore DB listener event received");
                 match event {
@@ -309,90 +312,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             if delta_ts <= 0 && delta_ts > REFRESH_REQUEST_TIMEWINDOW_SECONDS {
                                 let command = sensor_refresh_request.r_cmd;
                                 match command {
+                                    // Every command runs in the background, so the listener is free
+                                    // for the next request at once (a request waiting more than 15 s
+                                    // is ignored, and the status command alone can take ~25 s).
                                     0 => {
                                         // cmd => refresh
                                         log::info!("Command: refresh");
+                                        tokio::task::spawn_blocking(move || {
+                                            // get gpio pin as input and read state
+                                            let state = read_shared_state(&door_pin);
 
-                                        // get gpio pin as input and read state
-                                        let state = read_shared_state(&door_pin);
+                                            // get temp and humidity
+                                            let (t, h) = match read_dht22_once(&temp_pin) {
+                                                Ok(Reading { temperature, humidity }) => (temperature, humidity),
+                                                Err(_) => (0.0, 0.0),
+                                            };
 
-                                        // get temp and humidity
-                                        let t : f32;
-                                        let h : f32;
+                                            log::info!("State {:?}, Temp: {:.2}°F, Humidity: {:.2}%", state, t, h);
 
-                                        match read_dht22_once(&temp_pin) {
-                                            Ok(Reading {  temperature, humidity }) => {
-                                                t = temperature;
-                                                h = humidity;    
+                                            // (force) update (cloud) state and notify (Android) user
+                                            if let Err(error) = update_state_temp_f_humidity_and_notify_user(v_user, state, Some(t), Some(h), Some(true)) {
+                                                log::error!("Error on update_state_temp_f_humidity_and_notify_user {:?} - continuing", error);
                                             }
-                                            Err(_) => {
-                                                t = 0.0;
-                                                h = 0.0;                                                  
-                                            }
-                                        }
-
-                                        log::info!("State {:?}, Temp: {:.2}°F, Humidity: {:.2}%", state, t, h);
-
-                                        // (force) update (cloud) state and notify (Android) user
-                                        if let Err(error) = update_state_temp_f_humidity_and_notify_user(v_user, state, Some(t), Some(h), Some(true)) {
-                                            log::error!("Error on update_state_temp_f_humidity_and_notify_user {:?} - continuing", error);
-                                            // continue without this update
-                                        }
+                                        });
                                     }
                                     1 => {
                                         // cmd => status
                                         log::info!("Command: status");
-
-                                        // setup firestore
-                                        let db = FirestoreDb::with_options_service_account_key_file(
-                                            FirestoreDbOptions::new(config_env_var("GOOGLE_PROJECT_ID")?.to_string()),
-                                            config_env_var("GOOGLE_APPLICATION_CREDENTIALS")?.to_string().into()
-                                        ).await?;
-                                        log::info!("Firestore DB initialized");
-
-                                        // read temp and humidity
-                                        let t : f32;
-                                        let h : f32;
-
-                                        // Get the duration since Unix Epoch
-                                        let now = SystemTime::now().duration_since(UNIX_EPOCH)
-                                            .expect("Time went backwards"); // Handle clock drift safely
-
-                                        // Use f64 to match Python's double-precision float
-                                        let timestamp: f64 = now.as_secs_f64();
-
-                                        match read_dht22_with_retry(&temp_pin).await {
-                                            Ok(Reading {temperature, humidity}) => {
-                                                t = temperature;
-                                                h = humidity;    
+                                        tokio::spawn(async move {
+                                            if let Err(e) = report_status(door_pin, temp_pin).await {
+                                                log::error!("Status update failed: {:?}", e);
                                             }
-                                            Err(_) => {
-                                                t = 0.0;
-                                                h = 0.0;                                                  
-                                            }
-                                        }
-
-                                        log::info!("Temp: {:.2}°F, Humidity: {:.2}%, Timestamp: {}", t, h, timestamp);
-
-                                        // Update sensor document with current status
-                                        db.fluent()
-                                        .update()
-                                        .in_col(SENSORS_COLLECTION)
-                                        .document_id(config_env_var("GOOGLE_USER_ID")?.to_string().clone())
-                                        .object(&SensorObject {
-                                            online: true,
-                                            state: match read_shared_state(&door_pin) {
-                                                State::Open => "OPEN".to_lowercase().to_string(),
-                                                State::Closed => "CLOSED".to_lowercase().to_string(),
-                                            },
-                                            temp_f: t,
-                                            humidity: h,
-                                            timestamp: timestamp
-                                        })
-                                        .execute::<()>()
-                                        .await?;
-                                        log::info!("Status and temperature updated to current");
+                                        });
                                     },
+                                    2 => {
+                                        // cmd => record a clip (the app's Record button). In the
+                                        // background, so requests keep being handled meanwhile.
+                                        log::info!("Command: record a clip");
+                                        let r_ts = sensor_refresh_request.r_ts;
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Some(m) = &cam {
+                                                m.camera(true);
+                                            }
+                                            match record_clip(v_user, r_ts, CLIP_SECONDS) {
+                                                Ok(()) => log::info!("Clip recorded and uploaded"),
+                                                Err(e) => log::error!("record_clip: {:?}", e),
+                                            }
+                                            if let Some(m) = &cam {
+                                                m.camera(false);
+                                            }
+                                        });
+                                    }
                                     3 => {
                                         // cmd => status
                                         log::info!("Command: reboot");
@@ -459,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if let Some(m) = &mqtt_for_monitor {
                     if last_mqtt_door.map_or(true, |t| t.elapsed() >= publish_interval) {
                         m.door(matches!(read_shared_state(&sensor_pin_for_temp_monitor), State::Open));
+                        m.camera_state(); // so the camera doesn't show as stale between recordings
                         last_mqtt_door = Some(Instant::now());
                     }
                 }
@@ -616,6 +587,64 @@ pub fn update_state_temp_f_humidity_and_notify_user(user: String, state: State, 
 
         if result > 0 { return Err(PyValueError::new_err("Unexpected error")) };
         
+        Ok(())
+    })
+}
+
+/// The status command (r_cmd 1): reads the primary DHT22 (with retries) and updates sensors/<uid>
+/// with the door, temperature and humidity.
+async fn report_status(
+    door_pin: Arc<Mutex<InputPin>>,
+    temp_pin: Arc<Mutex<IoPin>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // setup firestore
+    let db = FirestoreDb::with_options_service_account_key_file(
+        FirestoreDbOptions::new(config_env_var("GOOGLE_PROJECT_ID")?.to_string()),
+        config_env_var("GOOGLE_APPLICATION_CREDENTIALS")?.to_string().into()
+    ).await?;
+    log::info!("Firestore DB initialized");
+
+    // Use f64 to match Python's double-precision float
+    let timestamp: f64 = SystemTime::now().duration_since(UNIX_EPOCH)
+        .expect("Time went backwards") // Handle clock drift safely
+        .as_secs_f64();
+
+    // read temp and humidity
+    let (t, h) = match read_dht22_with_retry(&temp_pin).await {
+        Ok(Reading { temperature, humidity }) => (temperature, humidity),
+        Err(_) => (0.0, 0.0),
+    };
+
+    log::info!("Temp: {:.2}°F, Humidity: {:.2}%, Timestamp: {}", t, h, timestamp);
+
+    // Update sensor document with current status
+    db.fluent()
+        .update()
+        .in_col(SENSORS_COLLECTION)
+        .document_id(config_env_var("GOOGLE_USER_ID")?.to_string().clone())
+        .object(&SensorObject {
+            online: true,
+            state: match read_shared_state(&door_pin) {
+                State::Open => "open".to_string(),
+                State::Closed => "closed".to_string(),
+            },
+            temp_f: t,
+            humidity: h,
+            timestamp,
+        })
+        .execute::<()>()
+        .await?;
+    log::info!("Status and temperature updated to current");
+    Ok(())
+}
+
+/// Records a clip for the app's Record button (r_cmd 2): Python records it, uploads it and notes it
+/// in the garage-cam device document, which tells the app it's ready. Takes the clip's length plus
+/// a few seconds; Python releases the GIL while it waits, so other calls still run.
+pub fn record_clip(user: String, request_ts: u64, seconds: u32) -> PyResult<()> {
+    Python::with_gil(|py| {
+        let firebase = PyModule::import_bound(py, "sensors_nhargrex_firestore")?;
+        firebase.getattr("record_clip")?.call1((user, request_ts, seconds))?;
         Ok(())
     })
 }

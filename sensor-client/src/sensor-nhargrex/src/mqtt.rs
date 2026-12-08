@@ -7,10 +7,14 @@
 //   home/garage/climate/state   {"temp_f":66.02,"temp_c":18.9,"humidity":40.8}   every minute
 //   home/garage/climate/status  "ok", or "error: <reason>"
 //   home/garage/door/state      {"open":1} or {"open":0}   on every change and every minute
+//   home/garage/cam/state       {"recording":1} while recording a clip for the app, else 0; every minute
+//   home/garage/cam/status      "ok"
 //
 // All retained. MQTT is optional: if the credentials can't be read the service runs as before.
 //
 use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const BOARD: &str = "garage";
@@ -19,6 +23,7 @@ const CLIENT_ID: &str = "sensor-nhargrex";
 #[derive(Clone)]
 pub struct Mqtt {
     client: AsyncClient,
+    recording: Arc<AtomicBool>, // the camera is recording a clip for the app
 }
 
 impl Mqtt {
@@ -42,8 +47,10 @@ impl Mqtt {
         options.set_keep_alive(Duration::from_secs(30));
         options.set_last_will(LastWill::new(topic("status"), "offline", QoS::AtLeastOnce, true));
         let (client, mut eventloop) = AsyncClient::new(options, 32);
+        let recording = Arc::new(AtomicBool::new(false));
 
         let announcer = client.clone();
+        let announcer_recording = recording.clone();
         tokio::spawn(async move {
             loop {
                 match eventloop.poll().await {
@@ -56,6 +63,8 @@ impl Mqtt {
                         );
                         publish(&announcer, "info", info);
                         publish(&announcer, "status", "online".to_string());
+                        publish(&announcer, "cam/status", "ok".to_string());
+                        publish_camera(&announcer, announcer_recording.load(Ordering::SeqCst));
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -65,7 +74,18 @@ impl Mqtt {
                 }
             }
         });
-        Some(Mqtt { client })
+        Some(Mqtt { client, recording })
+    }
+
+    /// The camera started (true) or finished (false) recording a clip for the app.
+    pub fn camera(&self, recording: bool) {
+        self.recording.store(recording, Ordering::SeqCst);
+        publish_camera(&self.client, recording);
+    }
+
+    /// Repeats the camera's state, so sensor-bridge doesn't mark it stale between recordings.
+    pub fn camera_state(&self) {
+        publish_camera(&self.client, self.recording.load(Ordering::SeqCst));
     }
 
     pub fn climate(&self, temp_f: f32, humidity: f32) {
@@ -90,6 +110,10 @@ impl Mqtt {
 
 fn topic(sub: &str) -> String {
     format!("home/{}/{}", BOARD, sub)
+}
+
+fn publish_camera(client: &AsyncClient, recording: bool) {
+    publish(client, "cam/state", format!(r#"{{"recording":{}}}"#, recording as u8));
 }
 
 /// Queues a retained message; it goes out when connected (the queue holds 32).
