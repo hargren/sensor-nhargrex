@@ -2,14 +2,22 @@
 
 Rust firmware (ESP-IDF, `std`) for the basement sensor: an ESP32-S3 DevKitC-1 (N16R8) with a BME280
 (temperature, humidity, pressure). Every 60 s it publishes a reading to the Mosquitto broker on the
-Raspberry Pi. Water flow (hall-effect sensor) comes later.
+Raspberry Pi, where `sensor-bridge` passes it to Firestore as the `basement-climate` device. Water
+flow (hall-effect sensor) comes later.
 
 ## MQTT
 
-| Topic | Payload | Retained |
-|---|---|---|
-| `home/basement/state` | `{"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234}` | yes |
-| `home/basement/status` | `online`, or `offline` (the broker's last will when the board disappears) | yes |
+All retained. `basement` is the board's name, cfg.toml's `device`.
+
+| Topic | Payload |
+|---|---|
+| `home/basement/status` | `online`, or `offline` (the broker's last will when the board disappears) |
+| `home/basement/info` | `{"mac":"98:c3:77:..","ip":"192.168.1.246","firmware":"0.2.0","chip":"esp32s3","reset":"PowerOn"}`, on every connection |
+| `home/basement/climate/state` | `{"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234,"ts":1797000000}` |
+| `home/basement/climate/status` | `ok`, or `error: <reason>` (e.g. `error: BME280 not found (check the wiring: ...)`) |
+
+`ts` is the reading's time (Unix seconds), sent once the clock has been set over the internet
+(SNTP). `reset` says why the board last started: `Brownout` means the power supply sagged.
 
 The broker (Pi, port 1883) needs a user name and password; the `basement` account may only publish
 under `home/basement/`. Watch it from the Pi:
@@ -55,6 +63,13 @@ long Windows paths. The log shows the board's Wi-Fi MAC, its IP and every readin
 ## Behaviour
 
 - Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own.
-- At start it checks the chip really is a BME280 (a BMP280 has no humidity; the log says so).
-- Wi-Fi and MQTT reconnect by themselves; the board restarts if Wi-Fi stays down 10 minutes or
-  after 10 failed sensor reads in a row.
+- It checks the chip really is a BME280 (a BMP280 has no humidity; the log and status say so).
+- Without a working sensor the board keeps running: after 3 failed reads in a row the climate
+  status says `error: ...`, and it keeps looking for the sensor every reading; `ok` again once it
+  reads. After 30 failed reads in a row (about 30 minutes) of a sensor that had been working, it
+  restarts, in case the I2C bus is stuck.
+- The first measurement after the sensor is set up is thrown away (it holds the chip's power-on
+  values), and readings outside the BME280's range count as failed reads.
+- Wi-Fi and MQTT reconnect by themselves; the board restarts if Wi-Fi stays down 10 minutes.
+- Power it from a plain 5 V USB charger or the PC. A USB-C socket on other equipment (an LED light)
+  can carry 12-24 V and burnt out the first board.

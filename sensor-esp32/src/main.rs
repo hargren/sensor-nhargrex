@@ -1,16 +1,20 @@
-//! Basement sensor: a BME280 (temperature, humidity, pressure) on I2C, published to the
-//! Raspberry Pi's Mosquitto broker every `interval_s` seconds.
+//! Basement sensor board: an ESP32-S3 with a BME280 (temperature, humidity, pressure) on I2C,
+//! publishing to the Raspberry Pi's Mosquitto broker every `interval_s` seconds for sensor-bridge
+//! (see sensor-bridge/README.md). <board> is cfg.toml's `device`, e.g. basement.
 //!
-//! Topics (both retained, so a new subscriber gets the latest straight away):
-//!   home/<device>/state   {"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234}
-//!   home/<device>/status  "online", or "offline" (sent by the broker if the board vanishes)
+//! Topics (all retained, so a new subscriber gets the latest straight away):
+//!   home/<board>/status          "online", or "offline" (sent by the broker if the board vanishes)
+//!   home/<board>/info            {"mac":"..","ip":"..","firmware":"0.2.0","chip":"esp32s3","reset":"PowerOn"}
+//!   home/<board>/climate/state   {"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234,"ts":1797000000}
+//!   home/<board>/climate/status  "ok", or "error: <reason>" (e.g. the BME280 isn't found)
 //!
 //! Wiring (BME280 breakout -> ESP32-S3 DevKitC-1): VCC -> 3V3, GND -> GND, SDA -> GPIO4, SCL -> GPIO5.
-//! Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own.
+//! Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own. The
+//! board keeps running without the sensor: it reports the error and keeps looking for it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use bme280::i2c::BME280;
@@ -18,10 +22,11 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::delay::{Delay, FreeRtos, BLOCK};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::hal::reset::restart;
+use esp_idf_svc::hal::reset::{restart, ResetReason};
 use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, LwtConfiguration, MqttClientConfiguration, QoS};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::sys::{esp, esp_wifi_sta_get_ap_info, wifi_ap_record_t};
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
@@ -57,10 +62,14 @@ const fn parse_u64(s: &str) -> u64 {
     n
 }
 
+const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
 /// Restart the board if Wi-Fi stays down this long (a fresh start usually fixes a stuck radio).
 const WIFI_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
-/// Restart the board after this many failed sensor reads in a row.
-const SENSOR_RESTART_AFTER: u32 = 10;
+/// Failed sensor reads in a row before the climate status says "error" (a single miss is not news).
+const SENSOR_ERROR_AFTER: u32 = 3;
+/// Failed reads in a row, after the sensor had been working, before restarting the board (in case
+/// the I2C bus is stuck). A sensor that was never found doesn't restart the board.
+const SENSOR_RESTART_AFTER: u32 = 30;
 
 fn main() -> Result<()> {
     // It is necessary to call this function once. Otherwise, some patches to the runtime
@@ -68,15 +77,16 @@ fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     let started = Instant::now();
-    log::info!("sensor-esp32 {} starting, device '{}'", env!("CARGO_PKG_VERSION"), CONFIG.device);
+    let reset = format!("{:?}", ResetReason::get()); // "Brownout" here means a poor power supply
+    log::info!("sensor-esp32 {FIRMWARE} starting, device '{}', reset reason {reset}", CONFIG.device);
 
     let p = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
 
-    // --- Sensor
+    // --- Sensor: looked for on the first read, and again on every read until it's found
     let i2c = I2cDriver::new(p.i2c0, p.pins.gpio4, p.pins.gpio5, &I2cConfig::new().baudrate(100.kHz().into()))?;
-    let mut sensor = Sensor::new(i2c)?;
+    let mut climate = Climate::new(i2c);
 
     // --- Wi-Fi (failure is not fatal: readings are still logged, and it keeps retrying)
     let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs))?, sysloop)?;
@@ -87,17 +97,23 @@ fn main() -> Result<()> {
         ..Default::default()
     }))?;
     wifi.start()?;
-    let mac = wifi.wifi().sta_netif().get_mac()?;
-    log::info!("Wi-Fi MAC {}", mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"));
+    let mac = wifi.wifi().sta_netif().get_mac()?.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    log::info!("Wi-Fi MAC {mac}");
     if CONFIG.wifi_ssid.is_empty() {
         log::warn!("No wifi_ssid in cfg.toml: logging readings only");
     } else if let Err(e) = connect_wifi(&mut wifi) {
         log::warn!("Wi-Fi: {e}; will retry");
     }
 
+    // --- Clock (SNTP), so readings carry the time they were taken once it's set
+    let _sntp = EspSntp::new_default().map_err(|e| log::warn!("SNTP: {e}")).ok();
+
     // --- MQTT (the client reconnects by itself; `connected` tracks its state)
-    let state_topic = format!("home/{}/state", CONFIG.device);
-    let status_topic = format!("home/{}/status", CONFIG.device);
+    let base = format!("home/{}", CONFIG.device);
+    let status_topic = format!("{base}/status");
+    let info_topic = format!("{base}/info");
+    let state_topic = format!("{base}/climate/state");
+    let sensor_status_topic = format!("{base}/climate/status");
     let connected = Arc::new(AtomicBool::new(false));
     let flag = connected.clone();
     let mut mqtt = EspMqttClient::new_cb(
@@ -134,7 +150,10 @@ fn main() -> Result<()> {
 
     let mut announced = false;
     let mut wifi_down_since: Option<Instant> = None;
-    let mut sensor_failures = 0;
+    let mut failures = 0;
+    let mut ever_read = false;
+    let mut sensor_status: Option<String> = None; // what the climate status should say
+    let mut published_status: Option<String> = None; // what it says on the broker
     loop {
         // Wi-Fi: reconnect if it dropped; restart the board if it stays down.
         if !CONFIG.wifi_ssid.is_empty() && !wifi.is_connected().unwrap_or(false) {
@@ -149,18 +168,27 @@ fn main() -> Result<()> {
             }
         }
 
-        // Presence: say "online" after every (re)connection, replacing the broker's "offline".
+        // After every (re)connection: "online" (replacing the broker's "offline"), the board's
+        // info, and the sensor status again.
         let up = connected.load(Ordering::SeqCst);
         if up && !announced {
-            announced = mqtt.publish(&status_topic, QoS::AtLeastOnce, true, b"online").is_ok();
+            let ip = wifi.wifi().sta_netif().get_ip_info().map(|i| i.ip.to_string()).unwrap_or_default();
+            let info = format!(
+                r#"{{"mac":"{mac}","ip":"{ip}","firmware":"{FIRMWARE}","chip":"esp32s3","reset":"{reset}"}}"#
+            );
+            announced = mqtt.publish(&status_topic, QoS::AtLeastOnce, true, b"online").is_ok()
+                && mqtt.publish(&info_topic, QoS::AtLeastOnce, true, info.as_bytes()).is_ok();
+            published_status = None;
         } else if !up {
             announced = false;
         }
 
-        match sensor.read() {
+        match climate.read() {
             Ok(r) => {
-                sensor_failures = 0;
-                let json = r.json(rssi(), started.elapsed().as_secs());
+                failures = 0;
+                ever_read = true;
+                sensor_status = Some("ok".to_string());
+                let json = r.json(rssi(), started.elapsed().as_secs(), unix_time());
                 log::info!("{json}");
                 if up {
                     if let Err(e) = mqtt.publish(&state_topic, QoS::AtLeastOnce, true, json.as_bytes()) {
@@ -169,11 +197,23 @@ fn main() -> Result<()> {
                 }
             }
             Err(e) => {
-                sensor_failures += 1;
-                log::error!("BME280 read failed ({sensor_failures} in a row): {e}");
-                if sensor_failures >= SENSOR_RESTART_AFTER {
+                failures += 1;
+                log::error!("Climate sensor ({failures} in a row): {e}");
+                if failures >= SENSOR_ERROR_AFTER {
+                    sensor_status = Some(format!("error: {e}"));
+                }
+                if ever_read && failures >= SENSOR_RESTART_AFTER {
+                    log::error!("The sensor stopped responding: restarting");
                     restart();
                 }
+            }
+        }
+
+        if up && sensor_status.is_some() && sensor_status != published_status {
+            let status = sensor_status.clone().unwrap_or_default();
+            if mqtt.publish(&sensor_status_topic, QoS::AtLeastOnce, true, status.as_bytes()).is_ok() {
+                log::info!("Climate status: {status}");
+                published_status = sensor_status.clone();
             }
         }
 
@@ -195,6 +235,12 @@ fn rssi() -> Option<i8> {
     esp!(unsafe { esp_wifi_sta_get_ap_info(&mut ap) }).ok().map(|_| ap.rssi)
 }
 
+/// Unix time in seconds, once SNTP has set the clock.
+fn unix_time() -> Option<u64> {
+    let s = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (s > 1_600_000_000).then_some(s)
+}
+
 struct Reading {
     temp_c: f32,
     humidity: f32,
@@ -202,63 +248,83 @@ struct Reading {
 }
 
 impl Reading {
-    fn json(&self, rssi: Option<i8>, uptime_s: u64) -> String {
+    fn json(&self, rssi: Option<i8>, uptime_s: u64, ts: Option<u64>) -> String {
         format!(
-            r#"{{"temp_c":{:.2},"temp_f":{:.2},"humidity":{:.1},"pressure_hpa":{:.1},"rssi":{},"uptime_s":{}}}"#,
+            r#"{{"temp_c":{:.2},"temp_f":{:.2},"humidity":{:.1},"pressure_hpa":{:.1},"rssi":{},"uptime_s":{}{}}}"#,
             self.temp_c,
             self.temp_c * 9.0 / 5.0 + 32.0,
             self.humidity,
             self.pressure_hpa,
             rssi.map_or_else(|| "null".to_string(), |r| r.to_string()),
             uptime_s,
+            ts.map_or_else(String::new, |t| format!(r#","ts":{t}"#)),
         )
     }
 }
 
-struct Sensor {
-    bme: BME280<I2cDriver<'static>>,
+/// The BME280. It's looked for on the I2C bus until found, and set up again after a failed read,
+/// so the board keeps running (and reporting) whatever the sensor does.
+struct Climate {
+    i2c: Option<I2cDriver<'static>>, // the bus, until the sensor is found (then the driver owns it)
+    bme: Option<BME280<I2cDriver<'static>>>,
+    ready: bool, // set up since it was found or last failed
     delay: Delay,
 }
 
-impl Sensor {
-    /// Finds the sensor at 0x76 or 0x77 and checks it really is a BME280 (cheap boards are
-    /// often a BMP280, which has no humidity).
-    fn new(mut i2c: I2cDriver<'static>) -> Result<Self> {
-        let mut found = None;
-        for addr in [0x76u8, 0x77] {
-            let mut id = [0u8];
-            if i2c.write_read(addr, &[0xD0], &mut id, BLOCK).is_ok() {
-                found = Some((addr, id[0]));
-                break;
-            }
-        }
-        let Some((addr, id)) = found else {
-            bail!("no sensor at I2C 0x76 or 0x77: check the wiring (SDA GPIO4, SCL GPIO5, 3V3, GND)");
-        };
-        match id {
-            0x60 => log::info!("BME280 found at 0x{addr:02x}"),
-            0x58 => bail!("the sensor at 0x{addr:02x} is a BMP280 (chip id 0x58): no humidity"),
-            other => bail!("unknown chip id 0x{other:02x} at 0x{addr:02x} (a BME280 is 0x60)"),
-        }
-        let mut delay = Delay::new_default();
-        let mut bme = if addr == 0x76 { BME280::new_primary(i2c) } else { BME280::new_secondary(i2c) };
-        bme.init(&mut delay).map_err(|e| anyhow!("BME280 init: {e:?}"))?;
-        // The first measurement after a reset returns the chip's power-on register values
-        // (seen as 23.4 °C, 87 %, 673 hPa), so take one and throw it away.
-        let _ = bme.measure(&mut delay);
-        Ok(Self { bme, delay })
+impl Climate {
+    fn new(i2c: I2cDriver<'static>) -> Self {
+        Self { i2c: Some(i2c), bme: None, ready: false, delay: Delay::new_default() }
     }
 
     fn read(&mut self) -> Result<Reading> {
-        let m = self.bme.measure(&mut self.delay).map_err(|e| anyhow!("{e:?}"))?;
+        if self.bme.is_none() {
+            let addr = find_bme280(self.i2c.as_mut().ok_or_else(|| anyhow!("no I2C bus"))?)?;
+            let i2c = self.i2c.take().ok_or_else(|| anyhow!("no I2C bus"))?;
+            self.bme = Some(if addr == 0x76 { BME280::new_primary(i2c) } else { BME280::new_secondary(i2c) });
+        }
+        let bme = self.bme.as_mut().ok_or_else(|| anyhow!("no sensor"))?;
+        if !self.ready {
+            bme.init(&mut self.delay).map_err(|e| anyhow!("BME280 setup failed ({e:?})"))?;
+            // The first measurement after a reset returns the chip's power-on register values
+            // (seen as 23.4 °C, 87 %, 673 hPa), so take one and throw it away.
+            let _ = bme.measure(&mut self.delay);
+            self.ready = true;
+        }
+        let m = match bme.measure(&mut self.delay) {
+            Ok(m) => m,
+            Err(e) => {
+                self.ready = false;
+                bail!("BME280 read failed ({e:?})");
+            }
+        };
         let r = Reading { temp_c: m.temperature, humidity: m.humidity, pressure_hpa: m.pressure / 100.0 };
         // The BME280's working range: anything outside it is a bad read, not the weather.
         if !(-40.0..=85.0).contains(&r.temp_c)
             || !(0.0..=100.0).contains(&r.humidity)
             || !(300.0..=1100.0).contains(&r.pressure_hpa)
         {
+            self.ready = false;
             bail!("reading out of range: {:.2} °C, {:.1} %, {:.1} hPa", r.temp_c, r.humidity, r.pressure_hpa);
         }
         Ok(r)
     }
+}
+
+/// Looks for the sensor at 0x76 and 0x77 and checks it really is a BME280 (cheap boards are often
+/// a BMP280, which has no humidity). Returns its address.
+fn find_bme280(i2c: &mut I2cDriver<'static>) -> Result<u8> {
+    for addr in [0x76u8, 0x77] {
+        let mut id = [0u8];
+        if i2c.write_read(addr, &[0xD0], &mut id, BLOCK).is_ok() {
+            return match id[0] {
+                0x60 => {
+                    log::info!("BME280 found at 0x{addr:02x}");
+                    Ok(addr)
+                }
+                0x58 => bail!("found a BMP280 at 0x{addr:02x}, which has no humidity"),
+                other => bail!("unknown chip 0x{other:02x} at 0x{addr:02x} (a BME280 is 0x60)"),
+            };
+        }
+    }
+    bail!("BME280 not found (check the wiring: SDA GPIO4, SCL GPIO5, 3V3, GND)")
 }
