@@ -164,7 +164,8 @@ def main() -> int:
     services = cfg.get("services", ["mosquitto", "sensor-nhargrex", "sensor-bridge"])
 
     now = utcnow()
-    bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Raspberry Pi"), now, cfg.get("devices", {}))
+    bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Raspberry Pi"), now,
+                    cfg.get("devices", {}), cfg.get("locations", {}))
     store = Firestore(args.dry_run)
     events: queue.Queue = queue.Queue()
 

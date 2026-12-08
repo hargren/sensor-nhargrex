@@ -109,7 +109,24 @@ class Status(BridgeTest):
 
     def test_default_name(self):
         writes = self.feed("home/basement-sump/water-flow/state", '{"flow_lpm": 0}', T0)
-        self.assertEqual(self.doc(writes, "devices/basement-sump-water-flow")["name"], "Basement sump water flow")
+        d = self.doc(writes, "devices/basement-sump-water-flow")
+        self.assertEqual((d["name"], d["icon"], d["changed"]), ("Basement sump water flow", None, {}))
+
+    def test_name_icon_and_location_from_the_config(self):
+        self.b.overrides = {"garage-door": {"name": "Door", "icon": "garage", "location": "garage"}}
+        d = self.doc(self.feed("home/garage/door/state", '{"open": 0}', T0), "devices/garage-door")
+        self.assertEqual((d["name"], d["icon"], d["location"]), ("Door", "garage", "garage"))
+
+    def test_locations_in_the_hub_document(self):
+        b = Bridge("uid1", "pi", "Raspberry Pi", T0, locations={"garage": {"name": "The garage", "icon": "garage"}})
+        self.assertEqual(b.start(T0, SYSTEM)[0].data["locations"], {"garage": {"name": "The garage", "icon": "garage"}})
+        writes = b.on_message("home/basement-sump/status", b"online", False, T0)
+        writes += b.on_message("home/basement-sump/water-flow/state", b'{"flow_lpm": 0}', False, T0)
+        writes += b.on_refresh(int(T0.timestamp()), T0, lambda: SYSTEM)
+        self.assertEqual(self.doc(writes[-2:], "hubs/pi")["locations"], {
+            "basement-sump": {"name": "Basement sump", "icon": None},  # a device's location, not in the config
+            "garage": {"name": "The garage", "icon": "garage"},
+        })
 
     def test_board_time_is_used_when_sent(self):
         writes = self.feed("home/basement/climate/state", reading(ts=1_797_000_000), T0)
@@ -189,6 +206,35 @@ class Door(BridgeTest):
             self.door(1 if 20 <= i < 35 else 0, T0 + timedelta(minutes=i))
         hour = self.doc(self.b.tick(T0 + timedelta(hours=1)), "devices/garage-door/hourly/2026121509")
         self.assertEqual(hour["stats"]["open"], {"min": 0.0, "avg": 0.25, "max": 1.0})
+
+    def test_when_it_last_changed(self):
+        d = self.doc(self.door(0, T0), "devices/garage-door")
+        self.assertEqual(d["changed"], {"open": None})  # first sight: unknown
+        opened = T0 + timedelta(minutes=5)
+        self.assertEqual(self.doc(self.door(1, opened), "devices/garage-door")["changed"], {"open": opened})
+        d = self.doc(self.b.on_refresh(int(T0.timestamp()) + 600, T0 + timedelta(minutes=10), lambda: SYSTEM),
+                     "devices/garage-door")
+        self.assertEqual(d["changed"], {"open": opened})  # unchanged by the readings in between
+
+    def test_last_change_survives_a_restart(self):
+        opened = T0 + timedelta(minutes=5)
+        self.door(0, T0)
+        self.door(1, opened)
+        state = json.loads(json.dumps(self.b.save_state()))
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(hours=2))
+        later.load_state(state, T0 + timedelta(hours=2))
+        # the broker replays the retained state: still open, so still "since" the saved time
+        later.on_message("home/garage/door/state", b'{"open": 1}', True, T0 + timedelta(hours=2))
+        writes = later.on_message("home/garage/door/state", b'{"open": 1}', False, T0 + timedelta(hours=2, minutes=1))
+        self.assertEqual(self.doc(writes, "devices/garage-door")["changed"], {"open": opened})
+
+    def test_changed_while_the_bridge_was_stopped(self):
+        self.door(1, T0)
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(hours=2))
+        later.load_state(json.loads(json.dumps(self.b.save_state())), T0 + timedelta(hours=2))
+        later.on_message("home/garage/door/state", b'{"open": 0}', True, T0 + timedelta(hours=2))  # closed meanwhile
+        writes = later.on_message("home/garage/door/state", b'{"open": 0}', False, T0 + timedelta(hours=2, minutes=1))
+        self.assertEqual(self.doc(writes, "devices/garage-door")["changed"], {"open": None})  # when: unknown
 
     def test_temperature_changes_are_not_written(self):
         self.online_with_reading()

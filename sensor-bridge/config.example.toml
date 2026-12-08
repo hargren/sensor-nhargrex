@@ -1,5 +1,5 @@
 # sensor-bridge settings: copy to ~/.config/sensor-bridge/config.toml on the Pi.
-# Everything is optional; these are the defaults.
+# Everything is optional; these are the defaults unless marked as an example.
 
 # Whose sensors these are: the Firebase uid. Default: GOOGLE_USER_ID from /etc/sensor-nhargrex/vars.
 # uid = ""
@@ -15,7 +15,29 @@ mqtt_env = "~/.config/mqtt/bridge.env"  # MQTT_USER / MQTT_PASS of the read-only
 # Reported in the hub document when the app asks for a refresh.
 services = ["mosquitto", "sensor-nhargrex", "sensor-bridge"]
 
-# Display name and location per device (default: from the board and type, e.g. "Basement climate").
-[devices.basement-climate]
+# Friendly names and icons the app shows. Icons are Material icon names the app knows, e.g.
+# garage, foundation, home, thermostat, sensor_door, water_drop, videocam, memory.
+# Without an entry the name is made from the id ("Basement", "Garage climate") and the app picks
+# an icon from the device type. Changes reach Firestore on the next refresh after a restart.
+
+# Examples:
+[locations.garage]
+name = "Garage"
+icon = "garage"
+
+[locations.basement]
 name = "Basement"
-location = "basement"
+icon = "foundation"
+
+[devices.garage-climate]
+name = "Climate"
+icon = "thermostat"
+
+[devices.garage-door]
+name = "Door"
+icon = "sensor_door"
+
+[devices.basement-climate]
+name = "Climate"
+icon = "thermostat"
+# location = "basement"  # default: the board's name

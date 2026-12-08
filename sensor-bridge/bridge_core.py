@@ -132,7 +132,10 @@ class Device:
     type: str
     name: str
     location: str
+    icon: str | None = None  # icon name for the app, from the config
     readings: dict = field(default_factory=dict)
+    # Event readings (WRITE_ON_CHANGE): reading -> (value, when it last changed, or None if unknown)
+    changed: dict = field(default_factory=dict)
     reading_time: datetime | None = None  # when the latest reading was taken
     rssi: int | None = None
     last_live: datetime | None = None  # when the bridge last received a live (not retained) reading
@@ -145,15 +148,18 @@ class Device:
 
 
 class Bridge:
-    def __init__(self, uid: str, hub_id: str, hub_name: str, started: datetime, devices: dict | None = None):
+    def __init__(self, uid: str, hub_id: str, hub_name: str, started: datetime, devices: dict | None = None,
+                 locations: dict | None = None):
         self.base = f"sensors/{uid}"
         self.hub_id = hub_id
         self.hub_name = hub_name
         self.started = started
-        self.overrides = devices or {}  # device id -> {"name": ..., "location": ...} from the config
+        self.overrides = devices or {}  # device id -> {"name", "location", "icon"} from the config
+        self.locations = locations or {}  # location id -> {"name", "icon"} from the config
         self.boards: dict[str, Board] = {}
         self.devices: dict[str, Device] = {}
         self.pending_hours: dict[str, Hour] = {}  # restored from the state file, waiting for their device
+        self.pending_changed: dict[str, dict] = {}  # likewise, the event readings' last changes
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
 
     # ----- events in, writes out
@@ -214,7 +220,17 @@ class Bridge:
             if not readings:
                 raise ValueError("state has no readings")
             d = self._device(board_id, typ)
-            changed = any(k in d.readings and d.readings[k] != v for k, v in readings.items() if k in WRITE_ON_CHANGE)
+            changed = False
+            for k, v in readings.items():
+                if k not in WRITE_ON_CHANGE:
+                    continue
+                last = d.changed.get(k)
+                if last is None:
+                    d.changed[k] = (v, None)  # first sight: when it last changed is unknown
+                elif last[0] != v:
+                    # A retained message means it changed while the bridge wasn't listening: time unknown.
+                    d.changed[k] = (v, None if retained else now)
+                    changed = changed or not retained
             d.readings = readings
             ts = msg.get("ts")
             if isinstance(ts, (int, float)) and ts > 1.6e9:  # the board's own clock, once it has one
@@ -273,10 +289,17 @@ class Bridge:
     def save_state(self) -> dict:
         hours = {i: h.to_json() for i, h in self.pending_hours.items()}
         hours.update({d.id: d.hour.to_json() for d in self.devices.values() if d.hour is not None})
-        return {"version": 1, "hours": hours}
+        changed = dict(self.pending_changed)
+        changed.update({d.id: d.changed for d in self.devices.values() if d.changed})
+        changed_json = {
+            dev_id: {k: [v, t.isoformat() if t else None] for k, (v, t) in c.items()}
+            for dev_id, c in changed.items()
+        }
+        return {"version": 1, "hours": hours, "changed": changed_json}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
-        """Restores hours in progress; an hour that ended while the bridge was stopped is written now."""
+        """Restores hours in progress (an hour that ended while the bridge was stopped is written now)
+        and when the event readings last changed."""
         writes: list[Write] = []
         start = hour_start(now)
         for dev_id, saved in state.get("hours", {}).items():
@@ -285,6 +308,10 @@ class Bridge:
                 writes += self._flush_hour(dev_id, hour)
             else:
                 self.pending_hours[dev_id] = hour
+        for dev_id, saved in state.get("changed", {}).items():
+            self.pending_changed[dev_id] = {
+                k: (float(v), datetime.fromisoformat(t) if t else None) for k, (v, t) in saved.items()
+            }
         return writes
 
     # ----- internals
@@ -300,8 +327,10 @@ class Bridge:
                 typ,
                 name=o.get("name") or f"{board_id.replace('-', ' ').capitalize()} {typ.replace('-', ' ')}",
                 location=o.get("location") or board_id,
+                icon=o.get("icon"),
             )
             d.hour = self.pending_hours.pop(dev_id, None)
+            d.changed = self.pending_changed.pop(dev_id, {})
             self.devices[dev_id] = d
         return d
 
@@ -353,13 +382,27 @@ class Bridge:
             "status_since": d.status_since,
             "readings": d.readings,
             "reading_time": d.reading_time,
+            "changed": {k: t for k, (v, t) in d.changed.items()},  # e.g. when the door last opened/closed
             "rssi": d.rssi,
+            "icon": d.icon,
             "updated": now,
         }
         return Write(f"{self.base}/devices/{d.id}", data, merge=sorted(data))
 
+    def _locations_doc(self) -> dict:
+        """Friendly name and icon of every location, from the config or made up from its id."""
+        ids = set(self.locations) | {d.location for d in self.devices.values()}
+        return {
+            i: {
+                "name": self.locations.get(i, {}).get("name") or i.replace("-", " ").capitalize(),
+                "icon": self.locations.get(i, {}).get("icon"),
+            }
+            for i in sorted(ids)
+        }
+
     def _hub_write(self, now: datetime, boards: bool = True, **extra) -> Write:
-        data = {"name": self.hub_name, "started": self.started, "last_seen": now, **extra}
+        data = {"name": self.hub_name, "started": self.started, "last_seen": now,
+                "locations": self._locations_doc(), **extra}
         if boards:  # left out at start, so the last known boards stay until their messages arrive
             data["boards"] = {b.id: b.doc() for b in self.boards.values()}
         return Write(f"{self.base}/hubs/{self.hub_id}", data, merge=sorted(data))
