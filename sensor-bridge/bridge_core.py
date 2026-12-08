@@ -36,6 +36,12 @@ REFRESH_CMDS = (0, 1)
 # Readings that are events rather than measurements: the device document is written whenever one
 # changes (a door opening, the camera starting to record), not just on status changes and refreshes.
 WRITE_ON_CHANGE = {"open", "recording"}
+# Readings whose change over the last 3 hours goes in the device document as "trend" (the app's
+# rising/falling pressure arrow). Each end is an average over 15 minutes, to smooth the noise.
+TREND_KEYS = ("pressure_hpa", "temp_f")
+TREND_SPAN = timedelta(hours=3)
+TREND_WINDOW = timedelta(minutes=15)
+TREND_MIN_SAMPLES = 5  # per window
 _NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
 
@@ -145,6 +151,7 @@ class Device:
     status_detail: str = ""
     status_since: datetime | None = None
     hour: Hour | None = None
+    history: list = field(default_factory=list)  # (time, {TREND_KEYS reading: value}), oldest first
 
 
 class Bridge:
@@ -160,6 +167,7 @@ class Bridge:
         self.devices: dict[str, Device] = {}
         self.pending_hours: dict[str, Hour] = {}  # restored from the state file, waiting for their device
         self.pending_changed: dict[str, dict] = {}  # likewise, the event readings' last changes
+        self.pending_history: dict[str, list] = {}  # likewise, the recent readings for trends
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
 
     # ----- events in, writes out
@@ -242,6 +250,7 @@ class Bridge:
             if not retained:  # a retained message is an old reading replayed by the broker
                 d.last_live = board.last_seen = now
                 writes += self._add_to_hour(d, readings, now)
+                self._remember(d, readings, now)
             status_writes = self._update_status(d, now)
             if not status_writes and changed and not retained and d.status is not None:
                 status_writes = [self._device_write(d, now)]  # e.g. the door opened
@@ -295,7 +304,10 @@ class Bridge:
             dev_id: {k: [v, t.isoformat() if t else None] for k, (v, t) in c.items()}
             for dev_id, c in changed.items()
         }
-        return {"version": 1, "hours": hours, "changed": changed_json}
+        history = dict(self.pending_history)
+        history.update({d.id: d.history for d in self.devices.values() if d.history})
+        history_json = {dev_id: [[t.isoformat(), s] for t, s in h] for dev_id, h in history.items()}
+        return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
         """Restores hours in progress (an hour that ended while the bridge was stopped is written now)
@@ -312,6 +324,10 @@ class Bridge:
             self.pending_changed[dev_id] = {
                 k: (float(v), datetime.fromisoformat(t) if t else None) for k, (v, t) in saved.items()
             }
+        keep_from = now - TREND_SPAN - TREND_WINDOW
+        for dev_id, saved in state.get("history", {}).items():
+            samples = [(datetime.fromisoformat(t), {k: float(v) for k, v in s.items()}) for t, s in saved]
+            self.pending_history[dev_id] = [(t, s) for t, s in samples if t >= keep_from]
         return writes
 
     # ----- internals
@@ -331,6 +347,7 @@ class Bridge:
             )
             d.hour = self.pending_hours.pop(dev_id, None)
             d.changed = self.pending_changed.pop(dev_id, {})
+            d.history = self.pending_history.pop(dev_id, [])
             self.devices[dev_id] = d
         return d
 
@@ -364,6 +381,28 @@ class Bridge:
         d.hour.add(readings)
         return writes
 
+    def _remember(self, d: Device, readings: dict, now: datetime) -> None:
+        """Keeps the last 3¼ hours of the TREND_KEYS readings, for _trend."""
+        sample = {k: readings[k] for k in TREND_KEYS if k in readings}
+        if sample:
+            d.history.append((now, sample))
+        keep_from = now - TREND_SPAN - TREND_WINDOW
+        while d.history and d.history[0][0] < keep_from:
+            d.history.pop(0)
+
+    def _trend(self, d: Device, now: datetime) -> dict:
+        """Each TREND_KEYS reading's change over the last 3 hours: the average of the last 15
+        minutes minus the average of the same 15 minutes 3 hours before. Left out until there's
+        enough history (so for the first 3 hours after a sensor starts reporting)."""
+        trend = {}
+        for key in TREND_KEYS:
+            recent = [s[key] for t, s in d.history if key in s and now - TREND_WINDOW <= t <= now]
+            past = [s[key] for t, s in d.history
+                    if key in s and now - TREND_SPAN - TREND_WINDOW <= t <= now - TREND_SPAN]
+            if len(recent) >= TREND_MIN_SAMPLES and len(past) >= TREND_MIN_SAMPLES:
+                trend[key] = round(sum(recent) / len(recent) - sum(past) / len(past), 2)
+        return trend
+
     def _flush_hour(self, dev_id: str, hour: Hour) -> list[Write]:
         if hour.samples == 0:
             return []
@@ -383,6 +422,7 @@ class Bridge:
             "readings": d.readings,
             "reading_time": d.reading_time,
             "changed": {k: t for k, (v, t) in d.changed.items()},  # e.g. when the door last opened/closed
+            "trend": self._trend(d, now),  # e.g. {"pressure_hpa": -1.8}: change over the last 3 hours
             "rssi": d.rssi,
             "icon": d.icon,
             "updated": now,

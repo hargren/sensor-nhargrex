@@ -28,13 +28,16 @@ Everything is under `sensors/<uid>/`, where `<uid>` is the owner's Firebase uid.
 
 | Document | Holds | Written |
 |---|---|---|
-| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
+| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
 | `devices/<id>/hourly/<yyyyMMddHH>` (UTC hour) | `start`, `samples`, `stats: {reading: {min, avg, max}}` | once, when the hour is over |
 | `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `boards: {<board>: {online, since, info, last_seen}}`, `locations: {<location>: {name, icon}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes |
 
 For a door, the hourly average of `open` is the fraction of the hour it was open. A sensor is
 `stale` when no reading has arrived for 10 minutes while its board is online. The
 bridge writes only the fields it owns, so fields the app may add later (such as `settings`) are kept.
+The trend compares the average of the last 15 minutes with the average of the same 15 minutes 3
+hours earlier (for `pressure_hpa` and `temp_f`); the readings it needs are kept in the state file,
+so a restart doesn't reset it. The app turns the pressure's into a rising/falling arrow.
 Friendly names and icons for devices and locations come from the config file
 (`[devices.<id>]`, `[locations.<id>]`; see `config.example.toml`).
 

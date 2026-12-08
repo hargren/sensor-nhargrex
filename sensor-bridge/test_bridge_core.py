@@ -249,6 +249,45 @@ class Door(BridgeTest):
         self.assertEqual(self.feed("home/basement/climate/state", reading(70), T0 + timedelta(minutes=1)), [])
 
 
+class Trend(BridgeTest):
+    def climb(self, bridge, minutes, start=T0, first=0):
+        """A reading a minute; pressure rises 0.01 hPa a minute (1.8 hPa in 3 hours)."""
+        for i in range(first, first + minutes):
+            msg = json.dumps({"temp_f": 66.0, "humidity": 40.0, "pressure_hpa": round(950 + 0.01 * i, 2)})
+            bridge.on_message("home/garage/climate/state", msg.encode(), False, start + timedelta(minutes=i))
+
+    def device_doc(self, bridge, now):
+        writes = bridge.on_refresh(int(now.timestamp()), now, lambda: SYSTEM)
+        return self.doc(writes, "devices/garage-climate")
+
+    def test_three_hour_change(self):
+        self.climb(self.b, 200)
+        d = self.device_doc(self.b, T0 + timedelta(minutes=199))
+        self.assertEqual(d["trend"], {"pressure_hpa": 1.8, "temp_f": 0.0})
+
+    def test_nothing_until_there_are_three_hours(self):
+        self.climb(self.b, 170)
+        self.assertEqual(self.device_doc(self.b, T0 + timedelta(minutes=169))["trend"], {})
+
+    def test_falling(self):
+        for i in range(200):
+            msg = json.dumps({"pressure_hpa": round(1000 - 0.02 * i, 2)})
+            self.feed("home/garage/climate/state", msg, T0 + timedelta(minutes=i))
+        self.assertEqual(self.device_doc(self.b, T0 + timedelta(minutes=199))["trend"], {"pressure_hpa": -3.6})
+
+    def test_history_survives_a_restart(self):
+        self.climb(self.b, 120)  # 2 hours, then the 07:05 reboot
+        state = json.loads(json.dumps(self.b.save_state()))
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=125))
+        later.load_state(state, T0 + timedelta(minutes=125))
+        self.climb(later, 80, first=120)  # minutes 120 .. 199
+        self.assertEqual(self.device_doc(later, T0 + timedelta(minutes=199))["trend"]["pressure_hpa"], 1.8)
+
+    def test_old_history_is_dropped(self):
+        self.climb(self.b, 400)
+        self.assertLessEqual(len(self.b.devices["garage-climate"].history), 196)  # 3 h 15 min
+
+
 class Refresh(BridgeTest):
     def test_answer(self):
         self.online_with_reading()
