@@ -69,7 +69,7 @@ private val READINGS = mapOf(
     "temp_f" to ReadingFormat("Temperature", "°F", 1),
     "temp_c" to ReadingFormat("Temperature", "°C", 1),
     "humidity" to ReadingFormat("Humidity", "%", 0),
-    "pressure_hpa" to ReadingFormat("Pressure", "hPa", 0),
+    "pressure_hpa" to ReadingFormat("Pressure", "hPa", 1),
     "flow_lpm" to ReadingFormat("Flow", "L/min", 1),
     "total_l" to ReadingFormat("Water used", "L", 0),
     "open" to ReadingFormat("Door", "", 0),
@@ -95,6 +95,38 @@ fun shownReadings(readings: Map<String, Double>): List<Pair<String, Double>> =
     readings.filterKeys { !(it == "temp_c" && "temp_f" in readings) && it != "open" && it != "recording" }
         .toList()
         .sortedBy { (k, _) -> ORDER.indexOf(k).let { if (it < 0) ORDER.size else it } }
+
+// ----- Pressure trend: the change over the last 3 hours (worked out by sensor-bridge), in the
+// usual barometer terms
+
+data class PressureTrend(val arrow: String, val words: String, val change: Double?)
+
+/** The pressure trend of a sensor with a barometer; a dash while there's under 3 hours of history. */
+fun pressureTrend(d: Device): PressureTrend? {
+    if ("pressure_hpa" !in d.readings) return null
+    val change = d.trend["pressure_hpa"] ?: return PressureTrend("–", "trend after 3 hours of readings", null)
+    val (arrow, words) = when {
+        change > 3.6 -> "↑" to "rising quickly"
+        change > 1.6 -> "↗" to "rising"
+        change > 0.5 -> "↗" to "rising slowly"
+        change >= -0.5 -> "→" to "steady"
+        change >= -1.6 -> "↘" to "falling slowly"
+        change >= -3.6 -> "↘" to "falling"
+        else -> "↓" to "falling quickly"
+    }
+    return PressureTrend(arrow, words, change)
+}
+
+/** "941.6 hPa ↘" (or "941.6 hPa –" while there's no trend yet). */
+fun pressureWithArrow(d: Device): String? {
+    val p = d.readings["pressure_hpa"] ?: return null
+    return "${formatReading("pressure_hpa", p)} ${pressureTrend(d)?.arrow ?: ""}".trim()
+}
+
+/** "Falling slowly: −1.2 hPa in 3 hours". */
+fun pressureTrendText(t: PressureTrend): String =
+    t.words.replaceFirstChar { it.uppercase() } +
+        (t.change?.let { ": %s hPa in 3 hours".format("%+.1f".format(it).replace('-', '−')) } ?: "")
 
 fun isDoor(d: Device) = "open" in d.readings || d.type == "door"
 

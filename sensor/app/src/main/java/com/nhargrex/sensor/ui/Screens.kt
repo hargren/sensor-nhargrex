@@ -188,7 +188,11 @@ private fun HomeScreen(ui: UiState, onRefresh: () -> Unit, onOpen: (Screen) -> U
                 Tile(Icons.Filled.Memory, "System", piLook(ui)) { onOpen(Screen.Pi) }
             }
             items(ui.places, key = { it.id }) { place ->
-                Tile(placeIcon(place), place.name, status = null) { onOpen(Screen.Location(place.id)) }
+                // a location with a barometer shows its pressure and trend arrow
+                val pressure = ui.devicesAt(place.id).firstNotNullOfOrNull { pressureWithArrow(it) }
+                Tile(placeIcon(place), place.name, status = null, subtitle = pressure) {
+                    onOpen(Screen.Location(place.id))
+                }
             }
         }
     }
@@ -202,7 +206,7 @@ private fun piLook(ui: UiState): Look = when (ui.piStatus) {
 }
 
 @Composable
-private fun Tile(icon: ImageVector, title: String, status: Look?, onClick: () -> Unit) {
+private fun Tile(icon: ImageVector, title: String, status: Look?, subtitle: String? = null, onClick: () -> Unit) {
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().height(96.dp),
@@ -215,6 +219,7 @@ private fun Tile(icon: ImageVector, title: String, status: Look?, onClick: () ->
             Column {
                 Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (status != null) StatusLine(status)
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium)
             }
         }
     }
@@ -356,10 +361,13 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
                 Text(formatReading(key, value), style = MaterialTheme.typography.headlineMedium, color = valueColor)
                 if (shown.size > 1) {
                     Text(
-                        shown.drop(1).joinToString("   ") { (k, v) -> formatReading(k, v) },
+                        shown.drop(1).joinToString("   ") { (k, v) -> readingText(d, k, v) },
                         style = MaterialTheme.typography.bodyLarge,
                         color = valueColor,
                     )
+                }
+                pressureTrend(d)?.takeIf { it.change != null }?.let {
+                    Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall)
                 }
             }
             extra()
@@ -368,6 +376,10 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
         }
     }
 }
+
+/** A reading for display; the pressure gets its trend arrow (a dash for the first 3 hours). */
+private fun readingText(d: Device, key: String, value: Double): String =
+    if (key == "pressure_hpa") pressureWithArrow(d) ?: formatReading(key, value) else formatReading(key, value)
 
 /** "5 min ago" when all is well, otherwise what's wrong. */
 private fun statusExtra(d: Device): String =
@@ -422,7 +434,8 @@ private fun SensorScreen(ui: UiState, id: String, vm: SensorViewModel, onPlayCli
             if (isDoor(d)) {
                 LabelValue("Door", doorText(d) + (d.changed["open"]?.let { " since ${clock(it)}" } ?: ""))
             }
-            for ((key, value) in shownReadings(d.readings)) LabelValue(readingFormat(key).label, formatReading(key, value))
+            for ((key, value) in shownReadings(d.readings)) LabelValue(readingFormat(key).label, readingText(d, key, value))
+            pressureTrend(d)?.let { Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall) }
             if (isCamera(d)) CameraControls(d, vm, onPlayClip)
         }
 

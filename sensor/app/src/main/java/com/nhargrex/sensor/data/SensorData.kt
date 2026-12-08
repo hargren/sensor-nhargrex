@@ -23,6 +23,7 @@ data class Device(
     val changed: Map<String, Instant?>, // event readings (a door's "open") -> when it last changed
     val rssi: Long?,
     val lastClip: LastClip?, // the camera's newest clip (written by the door service)
+    val trend: Map<String, Double>, // reading -> change over the last 3 hours (absent for the first 3 hours)
 )
 
 /** The newest camera clip. [request] is the app's record request it answers (null for a clip the
@@ -87,6 +88,7 @@ fun DocumentSnapshot.toDevice(): Device? {
         lastClip = get("last_clip").asMap().takeIf { it.isNotEmpty() }?.let { c ->
             LastClip(c["name"] as? String, c["time"].asInstant(), c["request"].asDouble()?.toLong(), c["error"] as? String)
         },
+        trend = get("trend").asMap().numbers(),
     )
 }
 
