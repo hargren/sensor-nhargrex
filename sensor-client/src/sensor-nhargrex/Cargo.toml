@@ -19,6 +19,7 @@ unflappable = "0.2.0"
 anyhow = "1.0"
 ctrlc = "3.2"
 libc = "0.2.178"
+rumqttc = { version = "0.24", default-features = false }  # MQTT to the Pi's broker (plain TCP, localhost)
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
