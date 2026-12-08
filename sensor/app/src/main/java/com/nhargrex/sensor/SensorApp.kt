@@ -1,20 +1,7 @@
 package com.nhargrex.sensor
 
 import android.app.Application
-import androidx.room.Room
 
-class SensorApp : Application() {
-
-    lateinit var database: AppDatabase
-        private set
-
-    override fun onCreate() {
-        super.onCreate()
-
-        database = Room.databaseBuilder(
-            applicationContext,
-            AppDatabase::class.java,
-            "sensor-db"
-        ).build()
-    }
-}
+/** The app's Application class (named in the manifest). Sensor history now comes from Firestore
+ *  (the Pi's hourly summaries), so there is no local database any more. */
+class SensorApp : Application()
