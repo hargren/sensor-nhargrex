@@ -12,6 +12,7 @@ import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.SensorDoor
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warehouse
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.filled.Yard
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.nhargrex.sensor.data.Device
+import com.nhargrex.sensor.data.LowHigh
 import com.nhargrex.sensor.data.Place
 import java.time.Duration
 import java.time.Instant
@@ -127,6 +129,28 @@ fun pressureWithArrow(d: Device): String? {
 fun pressureTrendText(t: PressureTrend): String =
     t.words.replaceFirstChar { it.uppercase() } +
         (t.change?.let { ": %s hPa in 3 hours".format("%+.1f".format(it).replace('-', '−')) } ?: "")
+
+// ----- Highs and lows over the last 24 hours (worked out by sensor-bridge)
+
+/** The shown readings that have a 24-hour high and low, in display order (none for a door or camera). */
+fun highsLows(d: Device): List<Pair<String, LowHigh>> =
+    shownReadings(d.readings).mapNotNull { (key, _) -> d.range[key]?.let { key to it } }
+
+/** A reading's icon, for the highs and lows. */
+fun readingIcon(key: String): ImageVector = when (key) {
+    "temp_f", "temp_c" -> Icons.Filled.Thermostat
+    "humidity" -> Icons.Filled.WaterDrop
+    "pressure_hpa" -> Icons.Filled.Speed
+    "flow_lpm", "total_l" -> Icons.Filled.Water
+    else -> Icons.Filled.Sensors
+}
+
+/** A value with a short unit only ("67.9°F", "44%", "942.3"): the icon says what it is. */
+fun formatCompact(key: String, value: Double): String {
+    val f = readingFormat(key)
+    val number = "%.${f.decimals}f".format(value)
+    return if (f.unit == "%" || f.unit.startsWith("°")) number + f.unit else number
+}
 
 fun isDoor(d: Device) = "open" in d.readings || d.type == "door"
 

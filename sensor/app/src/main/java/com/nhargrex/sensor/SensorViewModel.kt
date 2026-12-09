@@ -30,8 +30,9 @@ sealed interface Screen {
     data object Pi : Screen
 }
 
-/** Whether the Pi answered the last refresh request (its sensor-bridge echoes the request). */
-enum class PiStatus { Unknown, Checking, Online, NotResponding }
+/** Whether the Pi answered the last refresh request (its sensor-bridge echoes the request).
+ *  NoConnection: the request never reached Firebase (the phone is offline), so the Pi wasn't asked. */
+enum class PiStatus { Unknown, Checking, Online, NotResponding, NoConnection }
 
 data class UiState(
     val signedIn: Boolean = false,
@@ -106,15 +107,21 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         lastRefresh = now
         refreshJob = viewModelScope.launch {
             _ui.update { it.copy(refreshing = true, piStatus = PiStatus.Checking) }
-            val answered = try {
-                val rTs = repo.requestRefresh(uid)
-                withTimeoutOrNull(ANSWER_TIMEOUT_MS) { ui.first { it.hub?.answered == rTs } } != null
+            val status = try {
+                // The write waits for Firebase to accept it, which never happens while the phone is
+                // offline. (Firebase sends it later; the Pi ignores requests over 15 s old.)
+                val rTs = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { repo.requestRefresh(uid) }
+                when {
+                    rTs == null -> PiStatus.NoConnection
+                    withTimeoutOrNull(ANSWER_TIMEOUT_MS) { ui.first { it.hub?.answered == rTs } } != null ->
+                        PiStatus.Online
+                    else -> PiStatus.NotResponding
+                }
             } catch (e: Exception) {
-                false
+                Log.w("SensorViewModel", "refresh request failed: $e")
+                PiStatus.NoConnection
             }
-            _ui.update {
-                it.copy(refreshing = false, piStatus = if (answered) PiStatus.Online else PiStatus.NotResponding)
-            }
+            _ui.update { it.copy(refreshing = false, piStatus = status) }
         }
     }
 

@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
@@ -84,6 +86,7 @@ import com.nhargrex.sensor.data.Board
 import com.nhargrex.sensor.data.Clip
 import com.nhargrex.sensor.data.Device
 import com.nhargrex.sensor.data.HourSummary
+import com.nhargrex.sensor.data.LowHigh
 import com.nhargrex.sensor.data.defaultName
 import kotlinx.coroutines.launch
 
@@ -202,6 +205,7 @@ private fun piLook(ui: UiState): Look = when (ui.piStatus) {
     PiStatus.Online -> Look("Pi online", OK)
     PiStatus.Checking -> Look("Checking…", UNKNOWN)
     PiStatus.NotResponding -> Look("Pi not responding", BAD)
+    PiStatus.NoConnection -> Look("No connection (phone offline?)", WARN)
     PiStatus.Unknown -> Look("Pull down to check", UNKNOWN)
 }
 
@@ -366,6 +370,7 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
                         color = valueColor,
                     )
                 }
+                HighsLows(d)
                 pressureTrend(d)?.takeIf { it.change != null }?.let {
                     Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall)
                 }
@@ -373,6 +378,38 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
             extra()
             Spacer(Modifier.height(4.dp))
             StatusLine(deviceLook(d), statusExtra(d))
+        }
+    }
+}
+
+/** The last 24 hours' highs (↑) and lows (↓), each value next to its reading's icon, lined up in
+ *  columns. Nothing for a door or camera. */
+@Composable
+private fun HighsLows(d: Device) {
+    val items = highsLows(d)
+    if (items.isEmpty()) return
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for ((arrow, label, pick) in listOf(
+            Triple(Icons.Filled.ArrowUpward, "24-hour highs", { r: LowHigh -> r.high }),
+            Triple(Icons.Filled.ArrowDownward, "24-hour lows", { r: LowHigh -> r.low }),
+        )) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(arrow, contentDescription = label, modifier = Modifier.size(18.dp), tint = muted)
+                Spacer(Modifier.width(12.dp))
+                for ((key, range) in items) {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            readingIcon(key),
+                            contentDescription = readingFormat(key).label,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(formatCompact(key, pick(range)), style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
         }
     }
 }
@@ -435,6 +472,7 @@ private fun SensorScreen(ui: UiState, id: String, vm: SensorViewModel, onPlayCli
                 LabelValue("Door", doorText(d) + (d.changed["open"]?.let { " since ${clock(it)}" } ?: ""))
             }
             for ((key, value) in shownReadings(d.readings)) LabelValue(readingFormat(key).label, readingText(d, key, value))
+            HighsLows(d)
             pressureTrend(d)?.let { Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall) }
             if (isCamera(d)) CameraControls(d, vm, onPlayClip)
         }

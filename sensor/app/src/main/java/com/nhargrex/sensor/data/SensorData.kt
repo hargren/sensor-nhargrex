@@ -24,7 +24,11 @@ data class Device(
     val rssi: Long?,
     val lastClip: LastClip?, // the camera's newest clip (written by the door service)
     val trend: Map<String, Double>, // reading -> change over the last 3 hours (absent for the first 3 hours)
+    val range: Map<String, LowHigh>, // reading -> lowest and highest over the last 24 hours
 )
+
+/** A reading's lowest and highest over a period. */
+data class LowHigh(val low: Double, val high: Double)
 
 /** The newest camera clip. [request] is the app's record request it answers (null for a clip the
  *  door took); [error] says why a requested clip failed. */
@@ -89,6 +93,12 @@ fun DocumentSnapshot.toDevice(): Device? {
             LastClip(c["name"] as? String, c["time"].asInstant(), c["request"].asDouble()?.toLong(), c["error"] as? String)
         },
         trend = get("trend").asMap().numbers(),
+        range = get("range").asMap().mapNotNull { (k, v) ->
+            val m = v.asMap()
+            val low = m["min"].asDouble()
+            val high = m["max"].asDouble()
+            if (low != null && high != null) k to LowHigh(low, high) else null
+        }.toMap(),
     )
 }
 
