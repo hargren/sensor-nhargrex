@@ -288,6 +288,57 @@ class Trend(BridgeTest):
         self.assertLessEqual(len(self.b.devices["garage-climate"].history), 196)  # 3 h 15 min
 
 
+class Range(BridgeTest):
+    H0 = T0.replace(minute=0, second=0)  # 09:00
+
+    def temps(self, bridge, minutes, first=0, special=None):
+        """A reading a minute at 60 °F, except for special minutes: {minute: temp_f}."""
+        for i in range(first, first + minutes):
+            msg = json.dumps({"temp_f": (special or {}).get(i, 60.0), "pressure_hpa": 950.0})
+            bridge.on_message("home/garage/climate/state", msg.encode(), False, T0 + timedelta(minutes=i))
+
+    def device_doc(self, bridge, minute):
+        now = T0 + timedelta(minutes=minute)
+        bridge.tick(now)
+        return self.doc(bridge.on_refresh(int(now.timestamp()), now, lambda: SYSTEM), "devices/garage-climate")
+
+    def test_includes_the_hour_in_progress(self):
+        self.temps(self.b, 90, special={30: 58.5, 75: 61.25})  # 09:00 .. 10:29; 61.25 at 10:15
+        d = self.device_doc(self.b, 89)
+        self.assertEqual(d["range"], {"temp_f": {"min": 58.5, "max": 61.25},
+                                      "pressure_hpa": {"min": 950.0, "max": 950.0}})
+        self.assertEqual(d["range_since"], self.H0)
+
+    def test_last_24_hours_only(self):
+        self.temps(self.b, 26 * 60, special={0: 50.0, 1000: 70.0})  # 50 °F at 09:00, 70 °F at 01:40
+        d = self.device_doc(self.b, 24 * 60 + 29)  # 09:29 the next day: 09:00's hour still counts
+        self.assertEqual((d["range"]["temp_f"], d["range_since"]), ({"min": 50.0, "max": 70.0}, self.H0))
+        d = self.device_doc(self.b, 25 * 60)  # 10:00: it doesn't
+        self.assertEqual((d["range"]["temp_f"], d["range_since"]),
+                         ({"min": 60.0, "max": 70.0}, self.H0 + timedelta(hours=1)))
+
+    def test_old_hours_are_dropped(self):
+        self.temps(self.b, 3 * 24 * 60)
+        self.assertLessEqual(len(self.b.ranges["garage-climate"]), 25)
+
+    def test_door_open_has_no_range(self):
+        self.feed("home/garage/door/state", '{"open": 1}', T0)
+        now = T0 + timedelta(hours=1)
+        self.b.tick(now)
+        d = self.doc(self.b.on_refresh(int(now.timestamp()), now, lambda: SYSTEM), "devices/garage-door")
+        self.assertEqual(d["range"], {})
+
+    def test_survives_a_restart(self):
+        self.temps(self.b, 600, special={10: 55.0})  # 09:00 .. 18:59, then a restart
+        state = json.loads(json.dumps(self.b.save_state()))
+        now = T0 + timedelta(minutes=605)
+        later = Bridge("uid1", "pi", "Raspberry Pi", now)
+        later.load_state(state, now)
+        self.temps(later, 5, first=605)
+        d = self.device_doc(later, 609)
+        self.assertEqual((d["range"]["temp_f"]["min"], d["range_since"]), (55.0, self.H0))
+
+
 class Refresh(BridgeTest):
     def test_answer(self):
         self.online_with_reading()

@@ -28,7 +28,7 @@ Everything is under `sensors/<uid>/`, where `<uid>` is the owner's Firebase uid.
 
 | Document | Holds | Written |
 |---|---|---|
-| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
+| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `range` (e.g. `{"temp_f": {"min": 58.1, "max": 67.9}}`: each measurement's lowest and highest over the last 24 hours), `range_since` (when the hours `range` covers start), `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
 | `devices/<id>/hourly/<yyyyMMddHH>` (UTC hour) | `start`, `samples`, `stats: {reading: {min, avg, max}}` | once, when the hour is over |
 | `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `boards: {<board>: {online, since, info, last_seen}}`, `locations: {<location>: {name, icon}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes |
 
@@ -38,6 +38,9 @@ bridge writes only the fields it owns, so fields the app may add later (such as 
 The trend compares the average of the last 15 minutes with the average of the same 15 minutes 3
 hours earlier (for `pressure_hpa` and `temp_f`); the readings it needs are kept in the state file,
 so a restart doesn't reset it. The app turns the pressure's into a rising/falling arrow.
+The range comes from the hourly min/max of the last 24 hours plus the hour in progress (so it covers
+24 to 25 hours); those are kept in the state file too. While the bridge has less than a day of them,
+`range_since` says how far back it goes.
 Friendly names and icons for devices and locations come from the config file
 (`[devices.<id>]`, `[locations.<id>]`; see `config.example.toml`).
 
@@ -50,7 +53,7 @@ to every device document and sets `hubs/<hub>.answered` to the request's `r_ts`,
 the bridge (and so the Pi) is alive. Requests more than 15 s old and `r_cmd: 3` (reboot, the door
 service's job) are ignored.
 
-**Restarts.** The hours in progress are saved in `~/.local/state/sensor-bridge/state.json` every
+**Restarts.** The hours in progress (and the recent readings for trends and ranges) are saved in `~/.local/state/sensor-bridge/state.json` every
 10 minutes and on stop, so the daily 07:05 reboot doesn't cut an hour short; an hour that ended
 while the bridge was stopped is written when it starts again.
 

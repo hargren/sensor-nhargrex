@@ -42,6 +42,9 @@ TREND_KEYS = ("pressure_hpa", "temp_f")
 TREND_SPAN = timedelta(hours=3)
 TREND_WINDOW = timedelta(minutes=15)
 TREND_MIN_SAMPLES = 5  # per window
+# Each measurement's lowest and highest over this long go in the device document as "range" (the
+# app's low/high line), worked out from the hourly min/max, so it covers 24 to 25 hours.
+RANGE_SPAN = timedelta(hours=24)
 _NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
 
@@ -168,6 +171,8 @@ class Bridge:
         self.pending_hours: dict[str, Hour] = {}  # restored from the state file, waiting for their device
         self.pending_changed: dict[str, dict] = {}  # likewise, the event readings' last changes
         self.pending_history: dict[str, list] = {}  # likewise, the recent readings for trends
+        # device id -> start of a completed hour -> {measurement: [min, max]}, for the last 24 hours
+        self.ranges: dict[str, dict[datetime, dict[str, list]]] = {}
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
 
     # ----- events in, writes out
@@ -307,13 +312,20 @@ class Bridge:
         history = dict(self.pending_history)
         history.update({d.id: d.history for d in self.devices.values() if d.history})
         history_json = {dev_id: [[t.isoformat(), s] for t, s in h] for dev_id, h in history.items()}
-        return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json}
+        ranges_json = {dev_id: {t.isoformat(): s for t, s in r.items()} for dev_id, r in self.ranges.items()}
+        return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json,
+                "ranges": ranges_json}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
-        """Restores hours in progress (an hour that ended while the bridge was stopped is written now)
-        and when the event readings last changed."""
+        """Restores hours in progress (an hour that ended while the bridge was stopped is written now),
+        when the event readings last changed, and the recent readings for trends and ranges."""
         writes: list[Write] = []
         start = hour_start(now)
+        first = hour_start(now - RANGE_SPAN)
+        for dev_id, saved in state.get("ranges", {}).items():  # before the hours, which add to it
+            hours = {datetime.fromisoformat(t): {k: [float(lo), float(hi)] for k, (lo, hi) in s.items()}
+                     for t, s in saved.items()}
+            self.ranges[dev_id] = {t: s for t, s in hours.items() if t >= first}
         for dev_id, saved in state.get("hours", {}).items():
             hour = Hour.from_json(saved)
             if hour.start < start:
@@ -406,9 +418,30 @@ class Bridge:
     def _flush_hour(self, dev_id: str, hour: Hour) -> list[Write]:
         if hour.samples == 0:
             return []
+        ranges = self.ranges.setdefault(dev_id, {})
+        ranges[hour.start] = _lows_highs(hour)
+        for t in [t for t in ranges if t < hour.start - RANGE_SPAN]:
+            del ranges[t]
         return [Write(f"{self.base}/devices/{dev_id}/hourly/{hour_id(hour.start)}", hour.doc())]
 
+    def _range(self, d: Device, now: datetime) -> tuple[dict, datetime | None]:
+        """Each measurement's lowest and highest over the last 24 hours, from the completed hours and
+        the hour in progress, and the start of the first hour that covers (later than 24 hours ago
+        while the bridge has been keeping them for less than that)."""
+        first = hour_start(now - RANGE_SPAN)
+        hours = {t: s for t, s in self.ranges.get(d.id, {}).items() if t >= first}
+        if d.hour is not None and d.hour.start >= first:
+            hours[d.hour.start] = _lows_highs(d.hour)
+        lows_highs: dict[str, list] = {}
+        for stats in hours.values():
+            for k, (lo, hi) in stats.items():
+                r = lows_highs.get(k)
+                lows_highs[k] = [lo, hi] if r is None else [min(r[0], lo), max(r[1], hi)]
+        rng = {k: {"min": round(lo, 2), "max": round(hi, 2)} for k, (lo, hi) in lows_highs.items()}
+        return rng, min(hours, default=None)
+
     def _device_write(self, d: Device, now: datetime) -> Write:
+        rng, rng_since = self._range(d, now)
         data = {
             "name": d.name,
             "location": d.location,
@@ -423,6 +456,8 @@ class Bridge:
             "reading_time": d.reading_time,
             "changed": {k: t for k, (v, t) in d.changed.items()},  # e.g. when the door last opened/closed
             "trend": self._trend(d, now),  # e.g. {"pressure_hpa": -1.8}: change over the last 3 hours
+            "range": rng,  # e.g. {"temp_f": {"min": 58.1, "max": 67.9}}: over the last 24 hours
+            "range_since": rng_since,  # when the hours "range" covers start
             "rssi": d.rssi,
             "icon": d.icon,
             "updated": now,
@@ -446,3 +481,8 @@ class Bridge:
         if boards:  # left out at start, so the last known boards stay until their messages arrive
             data["boards"] = {b.id: b.doc() for b in self.boards.values()}
         return Write(f"{self.base}/hubs/{self.hub_id}", data, merge=sorted(data))
+
+
+def _lows_highs(hour: Hour) -> dict[str, list]:
+    """An hour's min and max of each measurement (not of event readings such as a door's open)."""
+    return {k: [s[0], s[1]] for k, s in hour.stats.items() if k not in WRITE_ON_CHANGE}
