@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The status-bar icon: the app icon's house and thermometer (see ic_launcher_foreground.xml), in
+     white on transparent as Android requires, moved to fill a 24 dp square. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <group
+        android:translateX="-22"
+        android:translateY="-21">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="3"
+            android:strokeLineJoin="round"
+            android:pathData="M54,28 L83,53 L72,53 L72,78 L36,78 L36,53 L25,53 Z M47,57.17 L47,44 A7,7 0 0 1 61,44 L61,57.17 A10.5,10.5 0 1 1 47,57.17 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M51.5,59.55 L51.5,49 A2.5,2.5 0 0 1 56.5,49 L56.5,59.55 A6,6 0 1 1 51.5,59.55 Z" />
+    </group>
+</vector>
