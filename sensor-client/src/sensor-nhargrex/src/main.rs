@@ -407,9 +407,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             
             let mut iv = interval(Duration::from_secs(10)); 
             
-            // Trackers for our two different schedules
+            // Trackers for our two different schedules. The last warning's time is saved, so a
+            // restart doesn't send the warning again within the quiet period.
             let mut last_publish_time: Option<Instant> = None;
-            let mut last_warning_time: Option<Instant> = None;
+            let mut last_warning: Option<SystemTime> = load_last_warning();
+            if let Some(t) = last_warning {
+                let ago = SystemTime::now().duration_since(t).map(|d| d.as_secs() / 60).unwrap_or(0);
+                log::info!("Last low-temperature warning: {} min ago", ago);
+            }
 
             let publish_interval = Duration::from_secs(UPDATE_TEMP_HUMIDITY_FREQUENCY_SECONDS);
             let warning_cooldown = Duration::from_secs(8 * 60 * 60); // 8 hours
@@ -463,12 +468,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                         // 2. Warning Logic (Non-blocking)
                         if temp_f < DHT22_TEMP_WARNING_F && temperature != 0.0 {
-                            let can_warn = match last_warning_time {
-                                None => true,
-                                Some(last) => last.elapsed() >= warning_cooldown,
-                            };
-
-                            if can_warn {
+                            if quiet_period_over(last_warning, warning_cooldown) {
                                 log::warn!("(Secondary) Temp below warning level: {:.2} °F", temp_f);
                                 if let Err(e) = update_state_temp_f_humidity_and_notify_user(
                                     monitor_user.clone(), 
@@ -478,7 +478,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     log::error!("Warning notification failed: {:?}", e);
                                 } else {
                                     // Only set the cooldown if notification actually succeeded
-                                    last_warning_time = Some(Instant::now());
+                                    let now = SystemTime::now();
+                                    save_last_warning(now);
+                                    last_warning = Some(now);
                                     log::info!("Warning sent. Cooldown active for 8 hours.");
                                 }
                             }
@@ -506,9 +508,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     });
 
-    // since we are starting up, and sensor state may have changed on device power-off
-    // make a one time update and notify
-    start_update_sensor_read_and_user_update_and_notitfy(
+    // Starting up: record the door and temperature (the door may have moved while the Pi was off),
+    // without a notification, as the Pi reboots every morning.
+    record_state_at_startup(
         startup_user.clone(),
         &sensor_secondary_temp_pin_for_startup,
         &sendor_door_pin_for_startup)
@@ -592,6 +594,55 @@ pub fn update_state_temp_f_humidity_and_notify_user(user: String, state: State, 
         
         Ok(())
     })
+}
+
+/// Records the door state, temperature and humidity in sensors/<uid> without a notification.
+pub fn update_state_temp_f_humidity(user: String, state: State, temp_f: f32, humidity: f32) -> PyResult<()> {
+    let s = match state {
+        State::Open => "open",
+        State::Closed => "closed",
+    };
+    Python::with_gil(|py| {
+        let firebase = PyModule::import_bound(py, "sensors_nhargrex_firestore")?;
+        let result: i32 = firebase.getattr("update_state")?.call1((user, s, temp_f, humidity))?.extract()?;
+        if result > 0 { return Err(PyValueError::new_err("Unexpected error")) };
+        Ok(())
+    })
+}
+
+/// When the last low-temperature warning went out is kept in a file, so the warning's quiet period
+/// survives restarts (the Pi reboots every morning).
+fn last_warning_file() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/var/tmp".to_string());
+    std::path::Path::new(&home).join(".local/state/sensor-nhargrex/last-low-temp-warning")
+}
+
+fn load_last_warning() -> Option<SystemTime> {
+    let secs: u64 = std::fs::read_to_string(last_warning_file()).ok()?.trim().parse().ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+fn save_last_warning(t: SystemTime) {
+    let path = last_warning_file();
+    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let saved = path.parent().map_or(Ok(()), |dir| std::fs::create_dir_all(dir))
+        .and_then(|_| std::fs::write(&path, secs.to_string()));
+    if let Err(e) = saved {
+        log::warn!("Couldn't save the low-temperature warning time to {}: {}", path.display(), e);
+    }
+}
+
+/// Whether the quiet period after the last warning is over. The Pi has no clock battery, so the
+/// clock can be behind until it syncs: a last warning in the future counts as recent, unless it's
+/// more than a whole quiet period ahead (then the saved time is wrong).
+fn quiet_period_over(last: Option<SystemTime>, quiet: Duration) -> bool {
+    match last {
+        None => true,
+        Some(t) => match SystemTime::now().duration_since(t) {
+            Ok(elapsed) => elapsed >= quiet,
+            Err(ahead) => ahead.duration() > quiet,
+        },
+    }
 }
 
 /// The status command (r_cmd 1): reads the primary DHT22 (with retries) and updates sensors/<uid>
@@ -805,7 +856,8 @@ pub async fn init_firestore_with_retry(
 }
 
 
-pub async fn start_update_sensor_read_and_user_update_and_notitfy(
+/// Records the door state and temperature in sensors/<uid> once at startup, without notifying.
+pub async fn record_state_at_startup(
     startup_user: String,
     sensor_secondary_temp_pin: &Arc<Mutex<IoPin>>,
     sendor_door_pin_for_startup: &Arc<Mutex<InputPin>>
@@ -837,17 +889,13 @@ pub async fn start_update_sensor_read_and_user_update_and_notitfy(
                     );  
                 }
                 else {
-                    if let Err(error) = update_state_temp_f_humidity_and_notify_user(
+                    if let Err(error) = update_state_temp_f_humidity(
                         startup_user.clone(),
                         read_shared_state(&sendor_door_pin_for_startup),
-                        Some(temp_f),
-                        Some(humidity),
-                        Some(false)
+                        temp_f,
+                        humidity,
                     ) {
-                        log::error!(
-                            "Error on update_state_temp_f_humidity_and_notify_user {:?}",
-                            error
-                        );
+                        log::error!("(Startup) Error on update_state_temp_f_humidity {:?}", error);
                     }
                 }
                 break;

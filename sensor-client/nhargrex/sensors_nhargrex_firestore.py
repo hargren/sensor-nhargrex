@@ -373,6 +373,25 @@ def update_state_and_notify_user(user, state, temp_f=None, humidity=None, force_
         logging.exception("update_state_and_notify_user error")
         raise
 
+# -- update_state(user, state, temp_f, humidity)
+# -- Records the door state, temperature and humidity in sensors/<user> without a notification (or a
+# -- clip): the door service's startup update, so the Pi's daily reboot doesn't notify.
+# -- returns 0 if Ok
+# -- returns 1 if Error
+def update_state(user, state, temp_f, humidity):
+    logging.info(f"update_state called: state={state!r}, temp={temp_f!r}, humidity={humidity!r}")
+    try:
+        _validate_user(user)
+        _validate_state(state)
+        _validate_temp(temp_f)
+        _validate_humidity(humidity)
+        _ensure_firebase_app()
+        _firestore_add_data(state, user, temp_f, humidity)
+    except (ValueError, RuntimeError):
+        logging.exception("update_state error")
+        return 1
+    return 0
+
 def update_temp_and_humidity(user, temp_f, humidity):
   try:
     _validate_user(user)
