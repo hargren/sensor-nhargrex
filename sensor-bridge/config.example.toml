@@ -15,6 +15,11 @@ mqtt_env = "~/.config/mqtt/bridge.env"  # MQTT_USER / MQTT_PASS of the read-only
 # Reported in the hub document when the app asks for a refresh.
 services = ["mosquitto", "sensor-nhargrex", "sensor-bridge"]
 
+# Share these sensors with these Google accounts (who also get the alerts), under this name, if
+# they've never been shared: once set up, the owner's app (Sharing) is in charge. Default: none.
+# share_with = ["someone@gmail.com"]
+# share_name = "Arizona"  # default: hub_name
+
 # Temperature alerts (°F) for every sensor with a temperature, unless the app sets a sensor's own.
 [alerts]
 low_f = 32

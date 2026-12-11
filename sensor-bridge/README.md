@@ -62,8 +62,19 @@ to normal", once the reading is 3 °F back inside (so a reading hovering at the 
 send alert after alert). At most one "too hot" (or "too cold") per sensor per hour; one held back
 that way gets no "back to normal" either. No alert at startup: the first reading only notes where
 the temperature is, and the state is saved across restarts, so a reading that's still too hot after
-the daily reboot doesn't alert again (one that crossed while the Pi was down does). An alert that
-can't be sent is retried for an hour.
+the daily reboot doesn't alert again (one that crossed while the Pi was down does). An alert goes to
+the owner and to everyone they've shared their sensors with who wants the alerts (below), and one
+that can't be sent is retried for an hour.
+
+**Sharing.** The owner shares their sensors from the app's Sharing screen, by the other person's
+Google email: `sensorsAccess/<uid>` (outside `sensors/`) holds `name` (what those people see),
+`viewers` and `notify` (the viewers who get the alerts; each can turn them off), all emails in
+lower case. The Firestore rules (`sensor-cloud/firestore.rules`) let viewers read the owner's
+sensors, ask for a refresh (`r_cmd: 1` only) and set alert thresholds; nothing else, and not the
+camera's clips. The bridge looks up each `notify` email's uid with Firebase Auth (so a hub with its
+own service account needs the Firebase Authentication Viewer role) and sends to its `fcmTokens`.
+`share_with` in the config shares the sensors when the bridge starts, but only if they've never been
+shared: after that the app is in charge, so someone the owner removed isn't added back.
 
 **Restarts.** The hours in progress (and the recent readings for trends and ranges, and the alert
 states) are saved in `~/.local/state/sensor-bridge/state.json` every
@@ -75,7 +86,7 @@ while the bridge was stopped is written when it starts again.
 | File | |
 |---|---|
 | `bridge_core.py` | what to write and when (no I/O, so it can be tested) |
-| `sensor_bridge.py` | the service: MQTT, Firestore, the refresh and alert-settings listeners, FCM |
+| `sensor_bridge.py` | the service: MQTT, Firestore, the refresh and alert-settings listeners, FCM to the owner and viewers |
 | `test_bridge_core.py` | tests, above all of the write rate: `python -m unittest -v` |
 | `mock_esp32.sh` | pretends to be a board, for testing without hardware |
 | `config.example.toml` | settings; copy to `~/.config/sensor-bridge/config.toml` |

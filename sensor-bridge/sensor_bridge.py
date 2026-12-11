@@ -136,36 +136,85 @@ class Firestore:
 
         return self.db.collection("sensors").document(uid).collection("alerts").on_snapshot(on_snapshot)
 
+    def seed_sharing(self, uid: str, emails: list[str], name: str) -> None:
+        """Shares the sensors with these emails (config share_with) if they've never been shared:
+        after that the owner's app is in charge, so a viewer the owner removed isn't added back."""
+        from google.api_core.exceptions import AlreadyExists
+
+        emails = sorted({e.strip().lower() for e in emails if e.strip()})
+        if not emails or self.dry_run:
+            return
+        try:
+            self.db.collection("sensorsAccess").document(uid).create(
+                {"name": name, "viewers": emails, "notify": emails})
+            log.info("shared these sensors with %d people from the config", len(emails))
+        except AlreadyExists:
+            log.info("sharing already set up; the app manages it")
+        except Exception as e:  # e.g. offline at start: try again at the next start
+            log.warning("couldn't set up sharing from the config: %s", e)
+
 
 class Notifier:
-    """Sends alerts to the phone with FCM, to the token the app saves in fcmTokens/<uid>. One that
-    can't be sent (no network, say) is retried on the next tick for up to an hour."""
+    """Sends alerts with FCM to the owner and to the people they've shared their sensors with who
+    want the alerts (sensorsAccess/<uid>.notify), at the tokens the app saves in fcmTokens/<uid>.
+    A delivery that fails (no network, say) is retried on the next tick for up to an hour."""
 
     def __init__(self, db, uid: str, dry_run: bool):
         self.db, self.uid, self.dry_run = db, uid, dry_run
-        self.pending: list[Alert] = []
+        self.pending: list[tuple[Alert, set]] = []  # an alert and the uids it has reached
+        self.uids: dict[str, str] = {}  # viewer email -> uid
 
     def send(self, alerts: list[Alert], now: datetime) -> None:
-        self.pending += alerts
+        self.pending += [(a, set()) for a in alerts]
+        if not self.pending:
+            return
+        try:
+            recipients = self._recipients()
+        except Exception as e:
+            log.warning("alerts not sent (%s); will retry", e)
+            recipients = []
         unsent = []
-        for a in self.pending:
-            if now - a.created > ALERT_RETRY_FOR:
-                log.warning("alert dropped, not sent for an hour: %s", a.title)
+        for a, reached in self.pending:
+            for uid, who in recipients:
+                if uid in reached:
+                    continue
+                try:
+                    self._send(a, uid)
+                    reached.add(uid)
+                    log.info("alert %s to %s: %s / %s", "logged (dry run)" if self.dry_run else "sent", who,
+                             a.title, a.body)
+                except Exception as e:  # network trouble, no token yet, ...
+                    log.warning("alert not sent to %s (%s); will retry: %s", who, e, a.title)
+            if recipients and all(uid in reached for uid, _ in recipients):
                 continue
-            try:
-                self._send(a)
-                log.info("alert %s: %s / %s", "logged (dry run)" if self.dry_run else "sent", a.title, a.body)
-            except Exception as e:  # network trouble, no token yet, ...
-                log.warning("alert not sent (%s); will retry: %s", e, a.title)
-                unsent.append(a)
+            if now - a.created > ALERT_RETRY_FOR:
+                log.warning("alert dropped, not sent to everyone for an hour: %s", a.title)
+                continue
+            unsent.append((a, reached))
         self.pending = unsent
 
-    def _send(self, a: Alert) -> None:
+    def _recipients(self) -> list[tuple[str, str]]:
+        """(uid, who for the log): the owner, then the viewers who want the alerts and have signed in."""
+        from firebase_admin import auth
+
+        recipients = [(self.uid, "owner")]
+        doc = self.db.collection("sensorsAccess").document(self.uid).get()
+        for email in (doc.to_dict() or {}).get("notify", []) if doc.exists else []:
+            if email not in self.uids:
+                try:
+                    self.uids[email] = auth.get_user_by_email(email).uid
+                except auth.UserNotFoundError:
+                    continue  # hasn't signed in to the app yet
+            if self.uids[email] != self.uid:
+                recipients.append((self.uids[email], email))
+        return recipients
+
+    def _send(self, a: Alert, uid: str) -> None:
         if self.dry_run:
             return
         from firebase_admin import messaging
 
-        doc = self.db.collection("fcmTokens").document(self.uid).get()
+        doc = self.db.collection("fcmTokens").document(uid).get()
         token = (doc.to_dict() or {}).get("token") if doc.exists else None
         if not token:
             raise RuntimeError("no FCM token: the app hasn't been signed in")
@@ -220,6 +269,7 @@ def main() -> int:
     log.info("alerts below %g °F and above %g °F unless the app sets a sensor's own",
              bridge.alert_defaults["low_f"], bridge.alert_defaults["high_f"])
     store = Firestore(args.dry_run)
+    store.seed_sharing(uid, cfg.get("share_with", []), cfg.get("share_name") or cfg.get("hub_name", "Shared sensors"))
     notifier = Notifier(store.db, uid, args.dry_run)
     events: queue.Queue = queue.Queue()
 
