@@ -11,8 +11,11 @@ import com.nhargrex.sensor.data.HourSummary
 import com.nhargrex.sensor.data.Hub
 import com.nhargrex.sensor.data.Place
 import com.nhargrex.sensor.data.SensorRepository
+import com.nhargrex.sensor.data.Sharing
 import com.nhargrex.sensor.data.defaultName
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,26 +25,30 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** The app's screens: home (the Pi and the locations) -> a location's sensors -> one sensor. */
+/** The app's screens: home (each site's Pi and locations) -> a location's sensors -> one sensor.
+ *  [owner] is the uid of the site the screen belongs to. */
 sealed interface Screen {
     data object Home : Screen
-    data class Location(val id: String) : Screen
-    data class Sensor(val id: String) : Screen
-    data object Pi : Screen
+    data class Location(val owner: String, val id: String) : Screen
+    data class Sensor(val owner: String, val id: String) : Screen
+    data class Pi(val owner: String) : Screen
+    data object Sharing : Screen
 }
 
-/** Whether the Pi answered the last refresh request (its sensor-bridge echoes the request).
+/** Whether a site's Pi answered the last refresh request (its sensor-bridge echoes the request).
  *  NoConnection: the request never reached Firebase (the phone is offline), so the Pi wasn't asked. */
 enum class PiStatus { Unknown, Checking, Online, NotResponding, NoConnection }
 
-data class UiState(
-    val signedIn: Boolean = false,
-    val email: String = "",
+/** One set of sensors and its Pi: the user's own ([mine]), or someone else's shared with them.
+ *  [notify]: for a shared site, whether its alerts come to this phone. */
+data class Site(
+    val owner: String,
+    val mine: Boolean,
+    val name: String,
     val devices: List<Device> = emptyList(),
     val hub: Hub? = null,
     val piStatus: PiStatus = PiStatus.Unknown,
-    val refreshing: Boolean = false,
-    val message: String? = null,
+    val notify: Boolean = false,
 ) {
     /** Locations from the Pi's config plus any a sensor reports from, by name. */
     val places: List<Place>
@@ -57,6 +64,18 @@ data class UiState(
     fun devicesAt(location: String): List<Device> = devices.filter { it.location == location }.sortedBy { it.name }
 }
 
+data class UiState(
+    val signedIn: Boolean = false,
+    val email: String = "",
+    val sites: List<Site> = emptyList(), // the user's own first, then shared ones by name
+    val sharing: Sharing? = null, // who the user's own sensors are shared with
+    val refreshing: Boolean = false,
+    val message: String? = null,
+) {
+    fun site(owner: String): Site? = sites.firstOrNull { it.owner == owner }
+    val mine: Site? get() = sites.firstOrNull { it.mine }
+}
+
 class SensorViewModel(private val repo: SensorRepository = SensorRepository()) : ViewModel() {
     private val auth = FirebaseAuth.getInstance()
     private val _ui = MutableStateFlow(UiState())
@@ -66,65 +85,110 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
     val backStack = mutableStateListOf<Screen>(Screen.Home)
 
     private var listeners: Job? = null
+    private val sharedListeners = mutableMapOf<String, Job>() // owner -> its devices and hub listeners
     private var refreshJob: Job? = null
     private var lastRefresh = 0L
     private val uid: String? get() = auth.currentUser?.uid
+    private val myEmail: String? get() = auth.currentUser?.email?.trim()?.lowercase()
 
     init {
         start()
     }
 
-    /** Starts listening to the signed-in user's sensors (again, after signing in). */
+    /** Starts listening to the signed-in user's sensors and those shared with them (again, after
+     *  signing in). */
     fun start() {
         listeners?.cancel()
+        sharedListeners.values.forEach { it.cancel() }
+        sharedListeners.clear()
         val user = auth.currentUser
         if (user == null) {
             _ui.value = UiState()
             return
         }
-        _ui.update { it.copy(signedIn = true, email = user.email ?: "") }
+        val me = user.uid
+        _ui.update {
+            it.copy(signedIn = true, email = user.email ?: "", sites = listOf(Site(me, mine = true, name = "Your sensors")))
+        }
         listeners = viewModelScope.launch {
-            launch { repo.devices(user.uid).collect { devices -> _ui.update { it.copy(devices = devices) } } }
-            launch { repo.hub(user.uid).collect { hub -> _ui.update { it.copy(hub = hub) } } }
+            watchSite(me)
+            launch { repo.sharing(me).collect { s -> _ui.update { it.copy(sharing = s) } } }
+            myEmail?.let { email -> launch { repo.sharedWith(email).collect { onShared(it, email) } } }
         }
         // So the Pi's notifications reach this phone (the token changes on reinstall).
         viewModelScope.launch {
             try {
-                repo.saveFcmToken(user.uid)
+                repo.saveFcmToken(me)
             } catch (e: Exception) {
                 Log.w("SensorViewModel", "couldn't save the FCM token: $e")
             }
         }
     }
 
-    /** Asks the Pi for fresh readings. It's online if its bridge answers within a few seconds.
-     *  Automatic refreshes (the app coming to the front) are skipped if one ran in the last 30 s. */
+    private fun kotlinx.coroutines.CoroutineScope.watchSite(owner: String) {
+        launch { repo.devices(owner).collect { devices -> updateSite(owner) { it.copy(devices = devices) } } }
+        launch { repo.hub(owner).collect { hub -> updateSite(owner) { it.copy(hub = hub) } } }
+    }
+
+    private fun updateSite(owner: String, change: (Site) -> Site) =
+        _ui.update { s -> s.copy(sites = s.sites.map { if (it.owner == owner) change(it) else it }) }
+
+    /** The sites shared with this user changed: add the new ones (and check their Pis), update the
+     *  others' names and alert switches, and drop any no longer shared. */
+    private fun onShared(shared: List<Sharing>, email: String) {
+        val me = uid ?: return
+        val others = shared.filter { it.owner != me }
+        val added = others.map { it.owner }.filter { it !in sharedListeners }
+        for (owner in sharedListeners.keys - others.map { it.owner }.toSet()) sharedListeners.remove(owner)?.cancel()
+        _ui.update { s ->
+            val mine = s.sites.filter { it.mine }
+            val sharedSites = others.map { sh ->
+                val site = s.site(sh.owner) ?: Site(sh.owner, mine = false, name = "")
+                site.copy(name = sh.name.ifBlank { "Shared sensors" }, notify = email in sh.notify)
+            }.sortedBy { it.name }
+            s.copy(sites = mine + sharedSites)
+        }
+        for (owner in added) {
+            sharedListeners[owner] = viewModelScope.launch { watchSite(owner) }
+            viewModelScope.launch { checkPi(owner) }
+        }
+    }
+
+    /** Asks each site's Pi for fresh readings. A Pi is online if its bridge answers within a few
+     *  seconds. Automatic refreshes (the app coming to the front) are skipped if one ran in the last 30 s. */
     fun refresh(force: Boolean = false) {
-        val uid = uid ?: return
+        if (uid == null) return
         if (refreshJob?.isActive == true) return
         val now = System.currentTimeMillis()
         if (!force && now - lastRefresh < MIN_AUTO_REFRESH_MS) return
         lastRefresh = now
         refreshJob = viewModelScope.launch {
-            _ui.update { it.copy(refreshing = true, piStatus = PiStatus.Checking) }
-            val status = try {
-                // The write waits for Firebase to accept it, which never happens while the phone is
-                // offline. (Firebase sends it later; the Pi ignores requests over 15 s old.)
-                val rTs = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { repo.requestRefresh(uid) }
-                when {
-                    rTs == null -> PiStatus.NoConnection
-                    withTimeoutOrNull(ANSWER_TIMEOUT_MS) { ui.first { it.hub?.answered == rTs } } != null ->
-                        PiStatus.Online
-                    else -> PiStatus.NotResponding
-                }
-            } catch (e: Exception) {
-                Log.w("SensorViewModel", "refresh request failed: $e")
-                PiStatus.NoConnection
-            }
-            _ui.update { it.copy(refreshing = false, piStatus = status) }
+            _ui.update { it.copy(refreshing = true) }
+            _ui.value.sites.map { site -> async { checkPi(site.owner) } }.awaitAll()
+            _ui.update { it.copy(refreshing = false) }
         }
     }
 
+    private suspend fun checkPi(owner: String) {
+        updateSite(owner) { it.copy(piStatus = PiStatus.Checking) }
+        val status = try {
+            // The write waits for Firebase to accept it, which never happens while the phone is
+            // offline. (Firebase sends it later; the Pi ignores requests over 15 s old.)
+            val rTs = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { repo.requestRefresh(owner) }
+            when {
+                rTs == null -> PiStatus.NoConnection
+                withTimeoutOrNull(ANSWER_TIMEOUT_MS) { ui.first { it.site(owner)?.hub?.answered == rTs } } != null ->
+                    PiStatus.Online
+                else -> PiStatus.NotResponding
+            }
+        } catch (e: Exception) {
+            Log.w("SensorViewModel", "refresh request failed: $e")
+            PiStatus.NoConnection
+        }
+        updateSite(owner) { it.copy(piStatus = status) }
+    }
+
+    /** Reboots the user's own Pi (people a site is shared with can't). */
     fun reboot() {
         val uid = uid ?: return
         viewModelScope.launch {
@@ -139,6 +203,80 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         }
     }
 
+    // ----- Sharing
+
+    /** Shares the user's sensors with the owner of a Google account, by its email. */
+    fun share(input: String) {
+        val me = uid ?: return
+        val email = input.trim().lowercase()
+        if (!EMAIL.matches(email)) return message("That doesn't look like an email address")
+        if (email == myEmail) return message("That's your own account")
+        // The name the people it's shared with see; the owner can change it on the Sharing screen.
+        val name = if (_ui.value.sharing == null) defaultSharedName() else null
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.share(me, email, name)
+                    "Shared with $email"
+                } catch (e: Exception) {
+                    Log.w("SensorViewModel", "share failed: $e")
+                    "Couldn't share: ${e.message}"
+                }
+            )
+        }
+    }
+
+    fun unshare(email: String) {
+        val me = uid ?: return
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.unshare(me, email)
+                    "No longer shared with $email"
+                } catch (e: Exception) {
+                    "Couldn't stop sharing: ${e.message}"
+                }
+            )
+        }
+    }
+
+    fun renameShared(name: String) {
+        val me = uid ?: return
+        val trimmed = name.trim().take(MAX_NAME)
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.renameShared(me, trimmed)
+                    "Saved"
+                } catch (e: Exception) {
+                    "Couldn't save the name: ${e.message}"
+                }
+            )
+        }
+    }
+
+    /** Turns a shared site's alerts on or off for this phone's user. */
+    fun setNotify(owner: String, on: Boolean) {
+        val email = myEmail ?: return
+        updateSite(owner) { it.copy(notify = on) }
+        viewModelScope.launch {
+            try {
+                repo.setNotify(owner, email, on)
+            } catch (e: Exception) {
+                updateSite(owner) { it.copy(notify = !on) }
+                message("Couldn't change the alerts: ${e.message}")
+            }
+        }
+    }
+
+    /** "Nicholas's sensors", from the account's name (or "Shared sensors"). */
+    private fun defaultSharedName(): String =
+        auth.currentUser?.displayName?.trim()?.substringBefore(' ')?.takeIf { it.isNotEmpty() }
+            ?.let { "$it's sensors" } ?: "Shared sensors"
+
+    // ----- Navigation
+
     fun open(screen: Screen) {
         backStack.add(screen)
     }
@@ -152,6 +290,8 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
 
     fun signOut() {
         listeners?.cancel()
+        sharedListeners.values.forEach { it.cancel() }
+        sharedListeners.clear()
         auth.signOut()
         backStack.clear()
         backStack.add(Screen.Home)
@@ -160,8 +300,10 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
 
     fun message(text: String?) = _ui.update { it.copy(message = text) }
 
-    suspend fun hourly(deviceId: String, hours: Int): List<HourSummary> =
-        uid?.let { repo.hourly(it, deviceId, hours) } ?: emptyList()
+    // ----- History and the camera (the camera only on the user's own site)
+
+    suspend fun hourly(owner: String, deviceId: String, hours: Int): List<HourSummary> =
+        repo.hourly(owner, deviceId, hours)
 
     suspend fun clips(): List<Clip> = uid?.let { repo.clips(it) } ?: emptyList()
 
@@ -196,7 +338,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
             return null
         }
         val clip = withTimeoutOrNull(RECORD_TIMEOUT_MS) {
-            ui.mapNotNull { s -> s.devices.firstOrNull { it.id == camera.id }?.lastClip?.takeIf { it.request == rTs } }
+            ui.mapNotNull { s -> s.mine?.devices?.firstOrNull { it.id == camera.id }?.lastClip?.takeIf { it.request == rTs } }
                 .first()
         }
         return when {
@@ -221,5 +363,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         const val ANSWER_TIMEOUT_MS = 8_000L
         const val MIN_AUTO_REFRESH_MS = 30_000L
         const val RECORD_TIMEOUT_MS = 60_000L // 10 s clip, upload, and maybe a door clip first
+        const val MAX_NAME = 60 // the rules' limit on the shared name
+        private val EMAIL = Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
     }
 }

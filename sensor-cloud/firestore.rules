@@ -1,11 +1,24 @@
 rules_version = '2';
 
-// Each signed-in user can read and write only the documents named after their own uid.
+// Each signed-in user can read and write the documents named after their own uid. An owner can
+// also share their sensors with other people by their Google email (sensorsAccess): those viewers
+// can read the sensors, ask the Pi for its status and change alert thresholds, nothing else.
 // The Raspberry Pi services use the Admin SDK, which these rules don't apply to.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isOwner(userId) {
       return request.auth != null && request.auth.uid == userId;
+    }
+    // The signed-in user's Google email, in lower case as sensorsAccess keeps them.
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+    function hasEmail() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    // Someone the owner has shared their sensors with. (No sharing document: an error, so denied.)
+    function isViewer(userId) {
+      return hasEmail() && myEmail() in get(/databases/$(database)/documents/sensorsAccess/$(userId)).data.viewers;
     }
 
     // The phone's FCM token, read by the Pi to send notifications.
@@ -14,16 +27,57 @@ service cloud.firestore {
     }
     // Door state, temperature and humidity, written by the Pi.
     match /sensors/{userId} {
-      allow read, create, update, delete: if isOwner(userId);
+      allow read: if isOwner(userId) || isViewer(userId);
+      allow create, update, delete: if isOwner(userId);
     }
     // Devices, hubs and their history (sensors/<uid>/devices/..., hubs/...), written by the Pi's
     // sensor-bridge; the app only reads them.
     match /sensors/{userId}/{path=**} {
-      allow read: if isOwner(userId);
+      allow read: if isOwner(userId) || isViewer(userId);
     }
-    // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 3 reboot).
+    // A device's own alert thresholds, set in the app by the owner or a viewer; the Pi reads them.
+    match /sensors/{userId}/alerts/{deviceId} {
+      allow create, update: if (isOwner(userId) || isViewer(userId)) && validAlert(request.resource.data);
+      allow delete: if isOwner(userId) || isViewer(userId);
+    }
+    // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 2 record, 3 reboot).
+    // A viewer may only ask for the status.
     match /sensorsRefreshRequest/{userId} {
       allow read, create, update, delete: if isOwner(userId);
+      allow create, update: if isViewer(userId)
+        && request.resource.data.keys().hasOnly(['r_ts', 'r_cmd'])
+        && request.resource.data.r_cmd == 1 && request.resource.data.r_ts is int;
+    }
+    // Who an owner's sensors are shared with: {name, viewers: [emails], notify: [emails]}.
+    // Only the owner changes it, except that a viewer can switch the site's alerts (their own
+    // email in notify) on and off. The app finds the sites shared with it by array-contains.
+    match /sensorsAccess/{ownerId} {
+      allow get: if isOwner(ownerId) || (hasEmail() && myEmail() in resource.data.viewers);
+      allow list: if hasEmail() && myEmail() in resource.data.viewers;
+      allow create: if isOwner(ownerId) && validAccess(request.resource.data);
+      allow update: if (isOwner(ownerId) && validAccess(request.resource.data))
+        || (hasEmail() && myEmail() in resource.data.viewers
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notify'])
+            && notifyChange().hasOnly([myEmail()]));
+      allow delete: if isOwner(ownerId);
+    }
+
+    function validAccess(d) {
+      return d.keys().hasOnly(['name', 'viewers', 'notify'])
+        && d.viewers is list && d.viewers.size() <= 20
+        && d.get('notify', []) is list && d.get('notify', []).size() <= 20
+        && d.get('name', '') is string && d.get('name', '').size() <= 60;
+    }
+    // The emails added to or removed from notify by this update.
+    function notifyChange() {
+      let before = resource.data.get('notify', []).toSet();
+      let after = request.resource.data.get('notify', []).toSet();
+      return after.difference(before).union(before.difference(after));
+    }
+    function validAlert(d) {
+      return d.keys().hasOnly(['low_f', 'high_f'])
+        && d.low_f is number && d.high_f is number
+        && d.low_f >= -60 && d.high_f <= 200 && d.low_f < d.high_f;
     }
   }
 }

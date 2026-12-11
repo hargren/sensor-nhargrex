@@ -62,6 +62,10 @@ data class HourSummary(val start: Instant, val samples: Long, val stats: Map<Str
 /** A camera clip in Storage: videos/<uid>/security-yyyyMMdd-HHmmss.mp4. */
 data class Clip(val name: String, val time: Instant?)
 
+/** Who an owner's sensors are shared with: sensorsAccess/<owner uid>. [name] is what the people
+ *  they're shared with see; [notify] are the viewers who get the site's alerts. Emails in lower case. */
+data class Sharing(val owner: String, val name: String, val viewers: List<String>, val notify: List<String>)
+
 private fun Any?.asInstant(): Instant? = (this as? Timestamp)?.toDate()?.toInstant()
 
 private fun Any?.asDouble(): Double? = (this as? Number)?.toDouble()
@@ -138,6 +142,12 @@ fun DocumentSnapshot.toHourSummary(): HourSummary? {
         if (min != null && avg != null && max != null) key to Stat(min, avg, max) else null
     }.toMap()
     return HourSummary(start, get("samples").asDouble()?.toLong() ?: 0, stats)
+}
+
+fun DocumentSnapshot.toSharing(): Sharing? {
+    if (!exists()) return null
+    fun strings(field: String) = (get(field) as? List<*>)?.filterIsInstance<String>() ?: emptyList()
+    return Sharing(id, getString("name") ?: "", strings("viewers"), strings("notify"))
 }
 
 /** "basement-sump" -> "Basement sump", as the bridge does when the config has no name. */
