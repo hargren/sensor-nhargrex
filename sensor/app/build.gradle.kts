@@ -12,6 +12,15 @@ kotlin {
     }
 }
 
+// Each release needs a higher versionCode than the last (Google Play rejects it otherwise): the number
+// of commits, which only goes up.
+val commitCount = providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
+    .standardOutput.asText.get().trim().toInt()
+
+// The Google Play upload key, if this PC has it: its file and password are in ~/.gradle/gradle.properties,
+// never in the repo. Without it, release builds are unsigned. Play re-signs the app with its own key.
+val uploadStoreFile = providers.gradleProperty("sensorUploadStoreFile").orNull
+
 android {
     namespace = "com.nhargrex.sensor"
     compileSdk = 36
@@ -21,8 +30,8 @@ android {
         minSdk = 34
         // Android 16, which Google Play requires (Android 15 and up draw edge to edge: MainActivity)
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = commitCount
+        versionName = "1.0.$commitCount"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -30,8 +39,20 @@ android {
         }
     }
 
+    signingConfigs {
+        if (uploadStoreFile != null) {
+            create("upload") {
+                storeFile = file(uploadStoreFile)
+                storePassword = providers.gradleProperty("sensorUploadPassword").get()
+                keyAlias = providers.gradleProperty("sensorUploadKeyAlias").get()
+                keyPassword = providers.gradleProperty("sensorUploadPassword").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("upload")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
