@@ -19,7 +19,8 @@ android {
     defaultConfig {
         applicationId = "com.nhargrex.sensor"
         minSdk = 34
-        targetSdk = 34
+        // Android 16, which Google Play requires (Android 15 and up draw edge to edge: MainActivity)
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0"
 

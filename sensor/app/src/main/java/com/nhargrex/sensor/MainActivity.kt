@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import com.firebase.ui.auth.AuthUI
@@ -27,6 +28,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Android 15+ draws apps behind the status and navigation bars. The top bar extends under the
+        // status bar and Scaffold pads the content clear of both; this makes the bars transparent
+        // with icons that suit the system's light or dark mode.
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // Android 13+ shows an app's notifications only after it asks (once; then it's in Settings).
         if (savedInstanceState == null && !Notifications.allowed(this)) {
