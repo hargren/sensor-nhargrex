@@ -45,6 +45,16 @@ TREND_MIN_SAMPLES = 5  # per window
 # Each measurement's lowest and highest over this long go in the device document as "range" (the
 # app's low/high line), worked out from the hourly min/max, so it covers 24 to 25 hours.
 RANGE_SPAN = timedelta(hours=24)
+# Temperature alerts: a notification when a sensor's temp_f goes above its high or below its low,
+# and another when it's back to normal. The thresholds are the config's [alerts] (default 32 and
+# 110 °F), or a device's own from the app (sensors/<uid>/alerts/<device>).
+ALERT_KEY = "temp_f"
+ALERT_DEFAULTS = {"low_f": 32.0, "high_f": 110.0}
+ALERT_LIMITS = (-60.0, 200.0)  # thresholds outside this are ignored
+# Back to normal only once this far back inside the threshold, so a reading hovering at it doesn't
+# send alert after alert.
+ALERT_HYSTERESIS_F = 3.0
+ALERT_QUIET = timedelta(hours=1)  # at most one "too hot" (or "too cold") alert per sensor per hour
 _NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
 
@@ -57,6 +67,17 @@ class Write:
     path: str
     data: dict
     merge: bool | list[str] = False
+
+
+@dataclass
+class Alert:
+    """A notification for the phone. kind: "high", "low" or "normal" (back to normal)."""
+
+    device: str
+    kind: str
+    title: str
+    body: str
+    created: datetime
 
 
 def parse_topic(topic: str) -> tuple[str, str, str | None] | None:
@@ -155,11 +176,17 @@ class Device:
     status_since: datetime | None = None
     hour: Hour | None = None
     history: list = field(default_factory=list)  # (time, {TREND_KEYS reading: value}), oldest first
+    # Temperature alert: "normal", "high" or "low"; None until the first live temp_f reading (or the
+    # state saved before a restart)
+    alert: str | None = None
+    alert_since: datetime | None = None
+    alert_notified: bool = False  # whether the alert went out (if so, so does "back to normal")
+    alert_last: dict = field(default_factory=dict)  # "high"/"low" -> when that alert last went out
 
 
 class Bridge:
     def __init__(self, uid: str, hub_id: str, hub_name: str, started: datetime, devices: dict | None = None,
-                 locations: dict | None = None):
+                 locations: dict | None = None, alerts: dict | None = None):
         self.base = f"sensors/{uid}"
         self.hub_id = hub_id
         self.hub_name = hub_name
@@ -174,6 +201,11 @@ class Bridge:
         # device id -> start of a completed hour -> {measurement: [min, max]}, for the last 24 hours
         self.ranges: dict[str, dict[datetime, dict[str, list]]] = {}
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
+        # The alert thresholds: the config's [alerts] for every device, and devices' own from the app
+        self.alert_defaults = _thresholds(alerts or {}) or dict(ALERT_DEFAULTS)
+        self.alert_settings: dict[str, dict] = {}  # device id -> {"low_f", "high_f"}
+        self.pending_alerts: dict[str, dict] = {}  # alert states restored from the state file
+        self.alerts: list[Alert] = []  # notifications to send: see take_alerts
 
     # ----- events in, writes out
 
@@ -256,9 +288,10 @@ class Bridge:
                 d.last_live = board.last_seen = now
                 writes += self._add_to_hour(d, readings, now)
                 self._remember(d, readings, now)
+                changed = self._check_alert(d, readings, now) or changed
             status_writes = self._update_status(d, now)
             if not status_writes and changed and not retained and d.status is not None:
-                status_writes = [self._device_write(d, now)]  # e.g. the door opened
+                status_writes = [self._device_write(d, now)]  # e.g. the door opened, or too hot
             writes += status_writes
 
         return writes
@@ -298,6 +331,26 @@ class Bridge:
             writes.append(self._device_write(d, now))
         return writes
 
+    def set_alert_settings(self, settings: dict[str, dict], now: datetime) -> list[Write]:
+        """The devices' own thresholds, from the app: device id -> {"low_f": 40, "high_f": 95}. Replaces
+        the previous ones; a device left out (or with unusable numbers) goes back to the defaults. The
+        new thresholds apply from the next reading; the device documents show them straight away."""
+        valid = {}
+        for dev_id, s in settings.items():
+            t = _thresholds(s if isinstance(s, dict) else {})
+            if t is not None:
+                valid[dev_id] = t
+        changed = [d for d in self.devices.values()
+                   if ALERT_KEY in d.readings and d.status is not None
+                   and valid.get(d.id) != self.alert_settings.get(d.id)]
+        self.alert_settings = valid
+        return [self._device_write(d, now) for d in changed]
+
+    def take_alerts(self) -> list[Alert]:
+        """The notifications to send since the last call."""
+        alerts, self.alerts = self.alerts, []
+        return alerts
+
     # ----- state kept across restarts (the Pi reboots daily at 07:05)
 
     def save_state(self) -> dict:
@@ -313,8 +366,18 @@ class Bridge:
         history.update({d.id: d.history for d in self.devices.values() if d.history})
         history_json = {dev_id: [[t.isoformat(), s] for t, s in h] for dev_id, h in history.items()}
         ranges_json = {dev_id: {t.isoformat(): s for t, s in r.items()} for dev_id, r in self.ranges.items()}
+        alerts = dict(self.pending_alerts)
+        alerts.update({
+            d.id: {
+                "state": d.alert,
+                "since": d.alert_since.isoformat() if d.alert_since else None,
+                "notified": d.alert_notified,
+                "last": {k: t.isoformat() for k, t in d.alert_last.items()},
+            }
+            for d in self.devices.values() if d.alert is not None
+        })
         return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json,
-                "ranges": ranges_json}
+                "ranges": ranges_json, "alerts": alerts}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
         """Restores hours in progress (an hour that ended while the bridge was stopped is written now),
@@ -340,6 +403,9 @@ class Bridge:
         for dev_id, saved in state.get("history", {}).items():
             samples = [(datetime.fromisoformat(t), {k: float(v) for k, v in s.items()}) for t, s in saved]
             self.pending_history[dev_id] = [(t, s) for t, s in samples if t >= keep_from]
+        for dev_id, saved in state.get("alerts", {}).items():
+            if saved.get("state") in ("normal", "high", "low"):
+                self.pending_alerts[dev_id] = saved
         return writes
 
     # ----- internals
@@ -360,8 +426,64 @@ class Bridge:
             d.hour = self.pending_hours.pop(dev_id, None)
             d.changed = self.pending_changed.pop(dev_id, {})
             d.history = self.pending_history.pop(dev_id, [])
+            saved = self.pending_alerts.pop(dev_id, None)
+            if saved is not None:
+                d.alert = saved["state"]
+                d.alert_since = datetime.fromisoformat(saved["since"]) if saved.get("since") else None
+                d.alert_notified = bool(saved.get("notified"))
+                d.alert_last = {k: datetime.fromisoformat(t) for k, t in saved.get("last", {}).items()}
             self.devices[dev_id] = d
         return d
+
+    def _thresholds_of(self, dev_id: str) -> dict:
+        return self.alert_settings.get(dev_id) or self.alert_defaults
+
+    def _place_name(self, location: str) -> str:
+        return self.locations.get(location, {}).get("name") or location.replace("-", " ").capitalize()
+
+    def _check_alert(self, d: Device, readings: dict, now: datetime) -> bool:
+        """Compares a live reading with the device's thresholds and queues a notification when it goes
+        too hot or too cold, or comes back. The first reading only notes where it is: no notification
+        at startup (the state saved before a restart carries on instead). True if the state changed."""
+        value = readings.get(ALERT_KEY)
+        if value is None:
+            return False
+        t = self._thresholds_of(d.id)
+        low, high = t["low_f"], t["high_f"]
+        beyond = "high" if value >= high else "low" if value <= low else None
+        if beyond is not None:
+            new = beyond
+        elif d.alert == "high" and value > high - ALERT_HYSTERESIS_F:
+            new = "high"  # not far enough back yet
+        elif d.alert == "low" and value < low + ALERT_HYSTERESIS_F:
+            new = "low"
+        else:
+            new = "normal"
+        if d.alert is None:
+            d.alert, d.alert_since = new, now
+            return False
+        if new == d.alert:
+            return False
+
+        was = d.alert
+        d.alert, d.alert_since = new, now
+        place, temp = self._place_name(d.location), f"{value:.0f}°F"
+        if new in ("high", "low"):
+            last = d.alert_last.get(new)
+            d.alert_notified = last is None or now - last >= ALERT_QUIET
+            if d.alert_notified:
+                d.alert_last[new] = now
+                if new == "high":
+                    title, body = f"{place} too hot: {temp}", f"{d.name}: above your {high:g}°F alert"
+                else:
+                    title, body = f"{place} too cold: {temp}", f"{d.name}: below your {low:g}°F alert"
+                self.alerts.append(Alert(d.id, new, title, body, now))
+        elif d.alert_notified:
+            d.alert_notified = False
+            limit = f"below {high:g}°F" if was == "high" else f"above {low:g}°F"
+            self.alerts.append(Alert(d.id, "normal", f"{place} back to normal: {temp}",
+                                     f"{d.name}: back {limit}", now))
+        return True
 
     def _status(self, d: Device, now: datetime) -> tuple[str | None, str]:
         board = self.boards.get(d.board)
@@ -460,9 +582,18 @@ class Bridge:
             "range_since": rng_since,  # when the hours "range" covers start
             "rssi": d.rssi,
             "icon": d.icon,
+            # e.g. {"state": "high", "since": ..., "low_f": 32, "high_f": 110}; None without a temperature
+            "alert": self._alert_doc(d),
             "updated": now,
         }
         return Write(f"{self.base}/devices/{d.id}", data, merge=sorted(data))
+
+    def _alert_doc(self, d: Device) -> dict | None:
+        if ALERT_KEY not in d.readings:
+            return None
+        t = self._thresholds_of(d.id)
+        return {"state": d.alert or "normal", "since": d.alert_since, "low_f": t["low_f"], "high_f": t["high_f"],
+                "custom": d.id in self.alert_settings}
 
     def _locations_doc(self) -> dict:
         """Friendly name and icon of every location, from the config or made up from its id."""
@@ -481,6 +612,16 @@ class Bridge:
         if boards:  # left out at start, so the last known boards stay until their messages arrive
             data["boards"] = {b.id: b.doc() for b in self.boards.values()}
         return Write(f"{self.base}/hubs/{self.hub_id}", data, merge=sorted(data))
+
+
+def _thresholds(s: dict) -> dict | None:
+    """{"low_f", "high_f"} as floats, or None unless both are numbers within ALERT_LIMITS, low < high."""
+    low, high = s.get("low_f"), s.get("high_f")
+    for v in (low, high):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or not ALERT_LIMITS[0] <= v <= ALERT_LIMITS[1]:
+            return None
+    return {"low_f": float(low), "high_f": float(high)} if low < high else None
 
 
 def _lows_highs(hour: Hour) -> dict[str, list]:

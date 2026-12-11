@@ -2,7 +2,7 @@
 
 Runs on the Raspberry Pi. It takes the readings the ESP32 sensor boards send to the Pi's
 Mosquitto broker (every 60 s) and keeps Firestore up to date, writing as little as possible so the
-project stays inside Firestore's free allowance. Alerts (FCM) come later.
+project stays inside Firestore's free allowance. It also sends temperature alerts to the phone (FCM).
 
 ## MQTT topics
 
@@ -28,7 +28,8 @@ Everything is under `sensors/<uid>/`, where `<uid>` is the owner's Firebase uid.
 
 | Document | Holds | Written |
 |---|---|---|
-| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `range` (e.g. `{"temp_f": {"min": 58.1, "max": 67.9}}`: each measurement's lowest and highest over the last 24 hours), `range_since` (when the hours `range` covers start), `rssi`, `updated` | when its status changes, when the app asks for a refresh, and when an event reading changes (a door's `open`) |
+| `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `range` (e.g. `{"temp_f": {"min": 58.1, "max": 67.9}}`: each measurement's lowest and highest over the last 24 hours), `range_since` (when the hours `range` covers start), `alert` (for a sensor with `temp_f`: `{"state": "normal" / "high" / "low", "since", "low_f", "high_f", "custom"}`, the thresholds in force and whether the app set them; null otherwise), `rssi`, `updated` | when its status changes, when the app asks for a refresh, when an event reading changes (a door's `open`), when its alert state changes, and when the app changes its thresholds |
+| `alerts/<device id>` | `low_f`, `high_f`: the device's own alert thresholds | by the app; the bridge only reads them |
 | `devices/<id>/hourly/<yyyyMMddHH>` (UTC hour) | `start`, `samples`, `stats: {reading: {min, avg, max}}` | once, when the hour is over |
 | `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `boards: {<board>: {online, since, info, last_seen}}`, `locations: {<location>: {name, icon}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes |
 
@@ -53,7 +54,19 @@ to every device document and sets `hubs/<hub>.answered` to the request's `r_ts`,
 the bridge (and so the Pi) is alive. Requests more than 15 s old and `r_cmd: 3` (reboot, the door
 service's job) are ignored.
 
-**Restarts.** The hours in progress (and the recent readings for trends and ranges) are saved in `~/.local/state/sensor-bridge/state.json` every
+**Alerts.** A sensor's `temp_f` is checked against its thresholds at every live reading: the
+config's `[alerts]` (`low_f = 32`, `high_f = 110` unless set), or the device's own from the app
+(`alerts/<device id>`, picked up within seconds). Going above the high or below the low sends a
+notification ("Garage too hot: 111°F") to the token in `fcmTokens/<uid>`; coming back sends "back
+to normal", once the reading is 3 °F back inside (so a reading hovering at the threshold doesn't
+send alert after alert). At most one "too hot" (or "too cold") per sensor per hour; one held back
+that way gets no "back to normal" either. No alert at startup: the first reading only notes where
+the temperature is, and the state is saved across restarts, so a reading that's still too hot after
+the daily reboot doesn't alert again (one that crossed while the Pi was down does). An alert that
+can't be sent is retried for an hour.
+
+**Restarts.** The hours in progress (and the recent readings for trends and ranges, and the alert
+states) are saved in `~/.local/state/sensor-bridge/state.json` every
 10 minutes and on stop, so the daily 07:05 reboot doesn't cut an hour short; an hour that ended
 while the bridge was stopped is written when it starts again.
 
@@ -62,7 +75,7 @@ while the bridge was stopped is written when it starts again.
 | File | |
 |---|---|
 | `bridge_core.py` | what to write and when (no I/O, so it can be tested) |
-| `sensor_bridge.py` | the service: MQTT, Firestore, the refresh listener |
+| `sensor_bridge.py` | the service: MQTT, Firestore, the refresh and alert-settings listeners, FCM |
 | `test_bridge_core.py` | tests, above all of the write rate: `python -m unittest -v` |
 | `mock_esp32.sh` | pretends to be a board, for testing without hardware |
 | `config.example.toml` | settings; copy to `~/.config/sensor-bridge/config.toml` |

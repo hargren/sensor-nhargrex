@@ -17,12 +17,12 @@ import signal
 import subprocess
 import time
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
 
-from bridge_core import Bridge, Write
+from bridge_core import Alert, Bridge, Write
 
 log = logging.getLogger("sensor-bridge")
 
@@ -32,6 +32,8 @@ SAVE_STATE_S = 10 * 60  # save the hours in progress (also saved on stop)
 REWATCH_S = 60 * 60  # renew the Firestore listener now and then, in case it has quietly died
 BURST_WAIT_S = 0.2  # messages arriving this close together are handled (and written) together
 BURST_MAX = 200
+ALERT_RETRY_FOR = timedelta(hours=1)  # keep retrying an alert that couldn't be sent for this long
+ALERT_CHANNEL = "alerts"  # the app's notification channel (Notifications.kt)
 
 
 def utcnow() -> datetime:
@@ -126,6 +128,55 @@ class Firestore:
 
         return self.db.collection("sensorsRefreshRequest").document(uid).on_snapshot(on_snapshot)
 
+    def watch_alert_settings(self, uid: str, events: queue.Queue):
+        """Listens to sensors/<uid>/alerts: each device's alert thresholds, set in the app."""
+
+        def on_snapshot(docs, changes, read_time):
+            events.put(("alert_settings", {doc.id: doc.to_dict() or {} for doc in docs}))
+
+        return self.db.collection("sensors").document(uid).collection("alerts").on_snapshot(on_snapshot)
+
+
+class Notifier:
+    """Sends alerts to the phone with FCM, to the token the app saves in fcmTokens/<uid>. One that
+    can't be sent (no network, say) is retried on the next tick for up to an hour."""
+
+    def __init__(self, db, uid: str, dry_run: bool):
+        self.db, self.uid, self.dry_run = db, uid, dry_run
+        self.pending: list[Alert] = []
+
+    def send(self, alerts: list[Alert], now: datetime) -> None:
+        self.pending += alerts
+        unsent = []
+        for a in self.pending:
+            if now - a.created > ALERT_RETRY_FOR:
+                log.warning("alert dropped, not sent for an hour: %s", a.title)
+                continue
+            try:
+                self._send(a)
+                log.info("alert %s: %s / %s", "logged (dry run)" if self.dry_run else "sent", a.title, a.body)
+            except Exception as e:  # network trouble, no token yet, ...
+                log.warning("alert not sent (%s); will retry: %s", e, a.title)
+                unsent.append(a)
+        self.pending = unsent
+
+    def _send(self, a: Alert) -> None:
+        if self.dry_run:
+            return
+        from firebase_admin import messaging
+
+        doc = self.db.collection("fcmTokens").document(self.uid).get()
+        token = (doc.to_dict() or {}).get("token") if doc.exists else None
+        if not token:
+            raise RuntimeError("no FCM token: the app hasn't been signed in")
+        messaging.send(messaging.Message(
+            token=token,
+            notification=messaging.Notification(title=a.title, body=a.body),
+            android=messaging.AndroidConfig(
+                priority="high", notification=messaging.AndroidNotification(channel_id=ALERT_CHANNEL)),
+            data={"device": a.device, "kind": a.kind},
+        ))
+
 
 def save_state(path: Path, bridge: Bridge) -> None:
     try:
@@ -165,8 +216,11 @@ def main() -> int:
 
     now = utcnow()
     bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Raspberry Pi"), now,
-                    cfg.get("devices", {}), cfg.get("locations", {}))
+                    cfg.get("devices", {}), cfg.get("locations", {}), cfg.get("alerts", {}))
+    log.info("alerts below %g °F and above %g °F unless the app sets a sensor's own",
+             bridge.alert_defaults["low_f"], bridge.alert_defaults["high_f"])
     store = Firestore(args.dry_run)
+    notifier = Notifier(store.db, uid, args.dry_run)
     events: queue.Queue = queue.Queue()
 
     writes = bridge.start(now, system_info(services))
@@ -190,7 +244,7 @@ def main() -> int:
     client.connect_async(cfg.get("mqtt_host", "localhost"), cfg.get("mqtt_port", 1883), keepalive=60)
     client.loop_start()
 
-    watch = store.watch_refresh(uid, events)
+    watches = [store.watch_refresh(uid, events), store.watch_alert_settings(uid, events)]
     watched_at = last_tick = last_save = time.monotonic()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: events.put(("stop",)))
@@ -224,25 +278,35 @@ def main() -> int:
                     if bridge.wants_refresh(r_ts, r_cmd, now):
                         log.info("answering refresh request %s", r_ts)
                         writes += bridge.on_refresh(r_ts, now, lambda: system_info(services))
+                elif ev[0] == "alert_settings":
+                    log.info("alert settings from the app: %s", ev[1])
+                    writes += bridge.set_alert_settings(ev[1], now)
 
             mono = time.monotonic()
+            alerts = bridge.take_alerts()
             if mono - last_tick >= TICK_S:
                 writes += bridge.tick(now)
                 last_tick = mono
                 store.commit(writes)  # also retries anything that failed
-            elif writes:
-                store.commit(writes)
+                notifier.send(alerts, now)  # likewise
+            else:
+                if writes:
+                    store.commit(writes)
+                if alerts:
+                    notifier.send(alerts, now)
             if mono - last_save >= SAVE_STATE_S:
                 save_state(args.state, bridge)
                 last_save = mono
             if mono - watched_at >= REWATCH_S:
-                watch.unsubscribe()
-                watch = store.watch_refresh(uid, events)
+                for w in watches:
+                    w.unsubscribe()
+                watches = [store.watch_refresh(uid, events), store.watch_alert_settings(uid, events)]
                 watched_at = mono
     finally:
         save_state(args.state, bridge)
         store.commit(bridge.stop(utcnow()))
-        watch.unsubscribe()
+        for w in watches:
+            w.unsubscribe()
         client.loop_stop()
         client.disconnect()
         log.info("stopped")

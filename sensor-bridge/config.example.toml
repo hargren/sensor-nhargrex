@@ -15,6 +15,11 @@ mqtt_env = "~/.config/mqtt/bridge.env"  # MQTT_USER / MQTT_PASS of the read-only
 # Reported in the hub document when the app asks for a refresh.
 services = ["mosquitto", "sensor-nhargrex", "sensor-bridge"]
 
+# Temperature alerts (°F) for every sensor with a temperature, unless the app sets a sensor's own.
+[alerts]
+low_f = 32
+high_f = 110
+
 # Friendly names and icons the app shows. Icons are Material icon names the app knows, e.g.
 # garage, foundation, home, thermostat, sensor_door, water_drop, videocam, memory.
 # Without an entry the name is made from the id ("Basement", "Garage climate") and the app picks

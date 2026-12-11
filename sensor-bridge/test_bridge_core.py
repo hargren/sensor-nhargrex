@@ -339,6 +339,111 @@ class Range(BridgeTest):
         self.assertEqual((d["range"]["temp_f"]["min"], d["range_since"]), (55.0, self.H0))
 
 
+class Alerts(BridgeTest):
+    def setUp(self):
+        self.b = Bridge("uid1", "pi", "Raspberry Pi", T0, locations={"basement": {"name": "Basement"}})
+        self.minute = 0
+
+    def temp(self, temp_f, bridge=None, retained=False):
+        """A reading a minute after the last one; returns the alerts it caused."""
+        b = bridge or self.b
+        self.minute += 1
+        now = T0 + timedelta(minutes=self.minute)
+        self.writes = b.on_message("home/basement/climate/state", reading(temp_f).encode(), retained, now)
+        return [(a.kind, a.title) for a in b.take_alerts()]
+
+    def test_too_hot_then_back_to_normal(self):
+        self.assertEqual(self.temp(100), [])
+        self.assertEqual(self.temp(110), [("high", "Basement too hot: 110°F")])
+        self.assertEqual(self.doc(self.writes, "devices/basement-climate")["alert"]["state"], "high")
+        self.assertEqual(self.temp(112), [])  # still too hot: no repeat
+        self.assertEqual(self.temp(108), [])  # not 3 °F back yet
+        self.assertEqual(self.temp(107), [("normal", "Basement back to normal: 107°F")])
+        self.assertEqual(self.doc(self.writes, "devices/basement-climate")["alert"]["state"], "normal")
+
+    def test_too_cold(self):
+        self.temp(40)
+        self.assertEqual(self.temp(31.5), [("low", "Basement too cold: 32°F")])
+        self.assertEqual(self.temp(34), [])
+        self.assertEqual(self.temp(35), [("normal", "Basement back to normal: 35°F")])
+
+    def test_the_message(self):
+        self.temp(100)
+        now = T0 + timedelta(minutes=5)
+        self.b.on_message("home/basement/climate/state", reading(111).encode(), False, now)
+        [a] = self.b.take_alerts()
+        self.assertEqual((a.device, a.kind, a.created), ("basement-climate", "high", now))
+        self.assertEqual((a.title, a.body), ("Basement too hot: 111°F", "Basement climate: above your 110°F alert"))
+        self.assertEqual(self.b.take_alerts(), [])
+
+    def test_no_alert_at_startup(self):
+        self.assertEqual(self.temp(115), [])  # already too hot when the bridge starts: no notification
+        self.assertEqual(self.temp(120), [])
+        self.assertEqual(self.temp(100), [])  # and no "back to normal" for an alert never sent
+        self.assertEqual(self.temp(111), [("high", "Basement too hot: 111°F")])
+
+    def test_retained_readings_never_alert(self):
+        self.temp(100)
+        self.assertEqual(self.temp(115, retained=True), [])
+        self.assertEqual(self.temp(115), [("high", "Basement too hot: 115°F")])
+
+    def test_at_most_one_alert_an_hour(self):
+        self.temp(100)
+        self.assertEqual(len(self.temp(111)), 1)
+        self.assertEqual(len(self.temp(105)), 1)  # back to normal
+        self.assertEqual(self.temp(111), [])  # too hot again within the hour: quiet
+        self.assertEqual(self.temp(105), [])  # so no "back to normal" either
+        self.minute += 60
+        self.assertEqual(len(self.temp(111)), 1)
+
+    def test_state_survives_a_restart(self):
+        self.temp(100)
+        self.temp(111)
+        state = json.loads(json.dumps(self.b.save_state()))
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=10),
+                       locations={"basement": {"name": "Basement"}})
+        later.load_state(state, T0 + timedelta(minutes=10))
+        self.minute = 10
+        self.assertEqual(self.temp(112, later), [])  # still too hot: no new alert
+        self.assertEqual(self.temp(104, later), [("normal", "Basement back to normal: 104°F")])
+
+    def test_crossing_while_the_bridge_was_stopped(self):
+        self.temp(100)
+        later = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=10))
+        later.load_state(json.loads(json.dumps(self.b.save_state())), T0 + timedelta(minutes=10))
+        self.assertEqual([k for k, _ in self.temp(111, later)], ["high"])  # a real change, not startup
+
+    def test_thresholds_from_the_config(self):
+        self.b = Bridge("uid1", "pi", "Raspberry Pi", T0, alerts={"low_f": 40, "high_f": 90})
+        self.temp(60)
+        self.assertEqual([k for k, _ in self.temp(39)], ["low"])
+        self.assertEqual(self.doc(self.writes, "devices/basement-climate")["alert"],
+                         {"state": "low", "since": T0 + timedelta(minutes=2), "low_f": 40.0, "high_f": 90.0,
+                          "custom": False})
+
+    def test_thresholds_from_the_app(self):
+        self.temp(80)
+        writes = self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, T0)
+        alert = self.doc(writes, "devices/basement-climate")["alert"]
+        self.assertEqual((alert["low_f"], alert["high_f"], alert["custom"]), (50.0, 75.0, True))
+        self.assertEqual([k for k, _ in self.temp(80)], ["high"])  # applies from the next reading
+        self.assertEqual(self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, T0), [])
+        writes = self.b.set_alert_settings({}, T0)  # removed: back to the defaults
+        self.assertEqual(self.doc(writes, "devices/basement-climate")["alert"]["high_f"], 110.0)
+        self.assertEqual([k for k, _ in self.temp(80)], ["normal"])
+
+    def test_unusable_thresholds_are_ignored(self):
+        self.temp(80)
+        for bad in [{"low_f": 80, "high_f": 70}, {"low_f": "cold", "high_f": 90}, {"high_f": 90},
+                    {"low_f": True, "high_f": 90}, {"low_f": -100, "high_f": 90}, "40-90"]:
+            self.b.set_alert_settings({"basement-climate": bad}, T0)
+            self.assertEqual(self.b.alert_settings, {}, bad)
+
+    def test_door_has_no_alert(self):
+        writes = self.feed("home/garage/door/state", '{"open": 1}', T0)
+        self.assertIsNone(self.doc(writes, "devices/garage-door")["alert"])
+
+
 class Refresh(BridgeTest):
     def test_answer(self):
         self.online_with_reading()
