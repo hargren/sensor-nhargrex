@@ -414,6 +414,7 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
                     Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall)
                 }
             }
+            alertText(d)?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = BAD, fontWeight = FontWeight.Bold) }
             extra()
             Spacer(Modifier.height(4.dp))
             StatusLine(deviceLook(d), statusExtra(d))
@@ -516,6 +517,8 @@ private fun SensorScreen(site: Site, id: String, vm: SensorViewModel, onPlayClip
             if (isCamera(d) && site.mine) CameraControls(d, vm, onPlayClip)
         }
 
+        if (d.alert != null) AlertsSection(site.owner, d, vm)
+
         if (charts.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("History", style = MaterialTheme.typography.titleMedium)
@@ -537,6 +540,70 @@ private fun SensorScreen(site: Site, id: String, vm: SensorViewModel, onPlayClip
         BoardSection(d, site.hub?.boards?.get(d.board))
     }
 }
+
+/** A temperature sensor's alerts: the thresholds, whether it's beyond one now, and a form to change
+ *  them (for the owner and the people it's shared with) or go back to the Pi's defaults. The Pi
+ *  picks up a change within seconds and reports the thresholds back, which refills the form. */
+@Composable
+private fun AlertsSection(owner: String, d: Device, vm: SensorViewModel) {
+    val a = d.alert ?: return
+    var low by rememberSaveable(d.id, a.lowF) { mutableStateOf(plainNumber(a.lowF)) }
+    var high by rememberSaveable(d.id, a.highF) { mutableStateOf(plainNumber(a.highF)) }
+    val lowF = low.trim().toDoubleOrNull()?.takeIf { it in ALERT_LIMITS }
+    val highF = high.trim().toDoubleOrNull()?.takeIf { it in ALERT_LIMITS }
+    val valid = lowF != null && highF != null && lowF < highF
+    val changed = lowF != a.lowF || highF != a.highF
+
+    Section("Alerts") {
+        Text(
+            "A notification when it goes below ${degrees(a.lowF)} or above ${degrees(a.highF)}, and again " +
+                "when it's back." + if (a.custom) "" else " These are the Pi's defaults.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        alertText(d)?.let {
+            Text(
+                it + (a.since?.let { t -> " since ${clock(t)}" } ?: ""),
+                style = MaterialTheme.typography.bodyLarge,
+                color = BAD,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedTextField(
+                value = low,
+                onValueChange = { low = it },
+                label = { Text("Below °F") },
+                singleLine = true,
+                isError = lowF == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+                value = high,
+                onValueChange = { high = it },
+                label = { Text("Above °F") },
+                singleLine = true,
+                isError = highF == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (!valid) {
+            Text(
+                "Both between −60 and 200°F, the first below the second.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = { vm.setAlerts(owner, d.id, lowF!!, highF!!) }, enabled = valid && changed) { Text("Save") }
+            if (a.custom) TextButton(onClick = { vm.resetAlerts(owner, d.id) }) { Text("Reset to defaults") }
+        }
+    }
+}
+
+/** 110.0 -> "110", 32.5 -> "32.5": for editing. */
+private fun plainNumber(x: Double): String = if (x % 1.0 == 0.0) x.toLong().toString() else x.toString()
 
 @Composable
 private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {

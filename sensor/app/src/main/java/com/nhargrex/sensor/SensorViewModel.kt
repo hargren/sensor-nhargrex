@@ -13,6 +13,7 @@ import com.nhargrex.sensor.data.Place
 import com.nhargrex.sensor.data.SensorRepository
 import com.nhargrex.sensor.data.Sharing
 import com.nhargrex.sensor.data.defaultName
+import com.nhargrex.sensor.ui.degrees
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -198,6 +199,36 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
                     "Reboot requested: the Pi is back in a minute or two"
                 } catch (e: Exception) {
                     "Couldn't send the reboot request"
+                }
+            )
+        }
+    }
+
+    // ----- Alerts: a sensor's own thresholds (the owner's or a viewer's), else the Pi's defaults
+
+    /** Saves a sensor's alert thresholds; the Pi picks them up within seconds. */
+    fun setAlerts(owner: String, deviceId: String, lowF: Double, highF: Double) {
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.setAlertThresholds(owner, deviceId, lowF, highF)
+                    "Alerts below ${degrees(lowF)} or above ${degrees(highF)}"
+                } catch (e: Exception) {
+                    Log.w("SensorViewModel", "set alerts failed: $e")
+                    "Couldn't save the alerts: ${e.message}"
+                }
+            )
+        }
+    }
+
+    fun resetAlerts(owner: String, deviceId: String) {
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.resetAlertThresholds(owner, deviceId)
+                    "Back to the Pi's default alerts"
+                } catch (e: Exception) {
+                    "Couldn't reset the alerts: ${e.message}"
                 }
             )
         }

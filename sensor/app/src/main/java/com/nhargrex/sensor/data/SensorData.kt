@@ -25,7 +25,12 @@ data class Device(
     val lastClip: LastClip?, // the camera's newest clip (written by the door service)
     val trend: Map<String, Double>, // reading -> change over the last 3 hours (absent for the first 3 hours)
     val range: Map<String, LowHigh>, // reading -> lowest and highest over the last 24 hours
+    val alert: AlertInfo?, // a sensor with a temperature: its alert thresholds and state
 )
+
+/** A temperature sensor's alert, as the Pi reports it: the thresholds in force ([custom]: set in the
+ *  app rather than the Pi's defaults) and whether it's "normal", "high" (too hot) or "low" (too cold). */
+data class AlertInfo(val state: String, val since: Instant?, val lowF: Double, val highF: Double, val custom: Boolean)
 
 /** A reading's lowest and highest over a period. */
 data class LowHigh(val low: Double, val high: Double)
@@ -103,6 +108,12 @@ fun DocumentSnapshot.toDevice(): Device? {
             val high = m["max"].asDouble()
             if (low != null && high != null) k to LowHigh(low, high) else null
         }.toMap(),
+        alert = get("alert").asMap().let { a ->
+            val low = a["low_f"].asDouble()
+            val high = a["high_f"].asDouble()
+            if (low == null || high == null) null
+            else AlertInfo(a["state"] as? String ?: "normal", a["since"].asInstant(), low, high, a["custom"] == true)
+        },
     )
 }
 

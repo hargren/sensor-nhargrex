@@ -53,6 +53,16 @@ class SensorRepository {
             .documents.mapNotNull { it.toHourSummary() }
             .reversed()
 
+    /** A sensor's own alert thresholds (°F), which the Pi uses instead of its defaults. */
+    suspend fun setAlertThresholds(uid: String, deviceId: String, lowF: Double, highF: Double) {
+        sensors(uid).collection("alerts").document(deviceId).set(mapOf("low_f" to lowF, "high_f" to highF)).await()
+    }
+
+    /** Back to the Pi's default thresholds. */
+    suspend fun resetAlertThresholds(uid: String, deviceId: String) {
+        sensors(uid).collection("alerts").document(deviceId).delete().await()
+    }
+
     /** Asks the Pi to report (r_cmd 1, as the app always has); returns the request's r_ts, which the
      *  bridge copies to hubs/pi.answered when it answers. */
     suspend fun requestRefresh(uid: String): Long = request(uid, 1)

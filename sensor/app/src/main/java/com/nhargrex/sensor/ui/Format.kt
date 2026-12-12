@@ -152,6 +152,23 @@ fun formatCompact(key: String, value: Double): String {
     return if (f.unit == "%" || f.unit.startsWith("°")) number + f.unit else number
 }
 
+// ----- Temperature alerts (the Pi's thresholds are in °F)
+
+/** "110°F", "32.5°F". */
+fun degrees(f: Double): String = if (f % 1.0 == 0.0) "${f.toLong()}°F" else "%.1f°F".format(f)
+
+/** The limits the Pi accepts for a threshold, as the Firestore rules do. */
+val ALERT_LIMITS = -60.0..200.0
+
+/** "Too hot" / "Too cold" while a sensor is beyond a threshold, else null. */
+fun alertText(d: Device): String? = d.alert?.let { a ->
+    when (a.state) {
+        "high" -> "Too hot: above ${degrees(a.highF)}"
+        "low" -> "Too cold: below ${degrees(a.lowF)}"
+        else -> null
+    }
+}
+
 fun isDoor(d: Device) = "open" in d.readings || d.type == "door"
 
 fun isCamera(d: Device) = d.type == "cam" || d.type == "camera"
