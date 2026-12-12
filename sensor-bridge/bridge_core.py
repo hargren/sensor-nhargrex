@@ -334,7 +334,8 @@ class Bridge:
     def set_alert_settings(self, settings: dict[str, dict], now: datetime) -> list[Write]:
         """The devices' own thresholds, from the app: device id -> {"low_f": 40, "high_f": 95}. Replaces
         the previous ones; a device left out (or with unusable numbers) goes back to the defaults. The
-        new thresholds apply from the next reading; the device documents show them straight away."""
+        new thresholds apply at once, to the latest reading (so the alert state the device document
+        shows always fits its thresholds), and the device documents show them straight away."""
         valid = {}
         for dev_id, s in settings.items():
             t = _thresholds(s if isinstance(s, dict) else {})
@@ -344,6 +345,9 @@ class Bridge:
                    if ALERT_KEY in d.readings and d.status is not None
                    and valid.get(d.id) != self.alert_settings.get(d.id)]
         self.alert_settings = valid
+        for d in changed:
+            if d.last_live is not None:  # only a live reading: a retained one may be old
+                self._check_alert(d, d.readings, now)
         return [self._device_write(d, now) for d in changed]
 
     def take_alerts(self) -> list[Alert]:

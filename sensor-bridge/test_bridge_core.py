@@ -423,14 +423,23 @@ class Alerts(BridgeTest):
 
     def test_thresholds_from_the_app(self):
         self.temp(80)
-        writes = self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, T0)
+        now = T0 + timedelta(minutes=1, seconds=20)
+        writes = self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, now)
         alert = self.doc(writes, "devices/basement-climate")["alert"]
-        self.assertEqual((alert["low_f"], alert["high_f"], alert["custom"]), (50.0, 75.0, True))
-        self.assertEqual([k for k, _ in self.temp(80)], ["high"])  # applies from the next reading
-        self.assertEqual(self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, T0), [])
-        writes = self.b.set_alert_settings({}, T0)  # removed: back to the defaults
-        self.assertEqual(self.doc(writes, "devices/basement-climate")["alert"]["high_f"], 110.0)
-        self.assertEqual([k for k, _ in self.temp(80)], ["normal"])
+        # applied at once to the latest reading: too hot, and the document says so
+        self.assertEqual((alert["low_f"], alert["high_f"], alert["custom"], alert["state"]), (50.0, 75.0, True, "high"))
+        self.assertEqual([a.kind for a in self.b.take_alerts()], ["high"])
+        self.assertEqual(self.temp(80), [])  # still too hot
+        self.assertEqual(self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, now), [])
+        writes = self.b.set_alert_settings({}, now)  # removed: back to the defaults, and to normal at once
+        alert = self.doc(writes, "devices/basement-climate")["alert"]
+        self.assertEqual((alert["high_f"], alert["state"]), (110.0, "normal"))
+        self.assertEqual([a.title for a in self.b.take_alerts()], ["Basement back to normal: 80°F"])
+
+    def test_new_thresholds_wait_for_a_live_reading(self):
+        self.feed("home/basement/climate/state", reading(80), T0, retained=True)  # an old reading, replayed
+        self.b.set_alert_settings({"basement-climate": {"low_f": 50, "high_f": 75}}, T0)
+        self.assertEqual(self.b.take_alerts(), [])
 
     def test_unusable_thresholds_are_ignored(self):
         self.temp(80)

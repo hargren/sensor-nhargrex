@@ -56,7 +56,8 @@ service's job) are ignored.
 
 **Alerts.** A sensor's `temp_f` is checked against its thresholds at every live reading: the
 config's `[alerts]` (`low_f = 32`, `high_f = 110` unless set), or the device's own from the app
-(`alerts/<device id>`, picked up within seconds). Going above the high or below the low sends a
+(`alerts/<device id>`, picked up within seconds and checked against the latest reading at once, so
+the alert state shown always fits the thresholds). Going above the high or below the low sends a
 notification ("Garage too hot: 111°F") to the token in `fcmTokens/<uid>`; coming back sends "back
 to normal", once the reading is 3 °F back inside (so a reading hovering at the threshold doesn't
 send alert after alert). At most one "too hot" (or "too cold") per sensor per hour; one held back
