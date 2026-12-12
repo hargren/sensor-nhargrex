@@ -6,7 +6,7 @@
 
 # This Pi's document: sensors/<uid>/hubs/<hub_id>
 hub_id = "pi"
-hub_name = "Raspberry Pi"
+hub_name = "Hub"  # the app shows it as the title of the hub's screen
 
 mqtt_host = "localhost"
 mqtt_port = 1883

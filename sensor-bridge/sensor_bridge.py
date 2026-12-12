@@ -264,7 +264,7 @@ def main() -> int:
     services = cfg.get("services", ["mosquitto", "sensor-nhargrex", "sensor-bridge"])
 
     now = utcnow()
-    bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Raspberry Pi"), now,
+    bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Hub"), now,
                     cfg.get("devices", {}), cfg.get("locations", {}), cfg.get("alerts", {}))
     log.info("alerts below %g °F and above %g °F unless the app sets a sensor's own",
              bridge.alert_defaults["low_f"], bridge.alert_defaults["high_f"])
