@@ -169,6 +169,31 @@ fun alertText(d: Device): String? = d.alert?.let { a ->
     }
 }
 
+/** A location's sensors at a glance, for its home-screen card, a line each: how many sensors are
+ *  online ("2 sensors online") and how many aren't ("1 sensor offline": not reporting for whatever
+ *  reason). (Its alerts are icons by its name: [placeAlerts].) */
+fun placeLooks(devices: List<Device>): List<Look> {
+    if (devices.isEmpty()) return listOf(Look("No sensors installed", UNKNOWN))
+    val online = devices.count { it.status == "ok" }
+    val offline = devices.size - online
+    return listOfNotNull(
+        Look("${sensors(online)} online", OK).takeIf { online > 0 },
+        Look("${sensors(offline)} offline", BAD).takeIf { offline > 0 },
+    )
+}
+
+/** A sensor beyond one of its alert thresholds: too hot ([hot]) or too cold, and its temperature. */
+data class ActiveAlert(val hot: Boolean, val temp: String)
+
+/** The location's sensors that are too hot or too cold right now. */
+fun placeAlerts(devices: List<Device>): List<ActiveAlert> = devices.mapNotNull { d ->
+    val state = d.alert?.state
+    if (state != "high" && state != "low") return@mapNotNull null
+    ActiveAlert(state == "high", d.readings["temp_f"]?.let { formatReading("temp_f", it) } ?: "")
+}
+
+private fun sensors(n: Int) = if (n == 1) "1 sensor" else "$n sensors"
+
 fun isDoor(d: Device) = "open" in d.readings || d.type == "door"
 
 fun isCamera(d: Device) = d.type == "cam" || d.type == "camera"
@@ -225,6 +250,7 @@ val OK = Color(0xFF2E7D32)
 val WARN = Color(0xFFF9A825)
 val BAD = Color(0xFFC62828)
 val UNKNOWN = Color(0xFF9E9E9E)
+val COLD = Color(0xFF1E88E5) // a too-cold alert (too hot is BAD's red)
 
 data class Look(val text: String, val color: Color)
 

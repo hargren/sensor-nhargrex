@@ -196,7 +196,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
             message(
                 try {
                     repo.requestReboot(uid)
-                    "Reboot requested: the Pi is back in a minute or two"
+                    "Reboot requested: the hub is back in a minute or two"
                 } catch (e: Exception) {
                     "Couldn't send the reboot request"
                 }
@@ -226,7 +226,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
             message(
                 try {
                     repo.resetAlertThresholds(owner, deviceId)
-                    "Back to the Pi's default alerts"
+                    "Back to the hub's default alerts"
                 } catch (e: Exception) {
                     "Couldn't reset the alerts: ${e.message}"
                 }
@@ -365,7 +365,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         val rTs = try {
             repo.requestRecording(uid)
         } catch (e: Exception) {
-            message("Couldn't ask the Pi to record")
+            message("Couldn't ask the hub to record")
             return null
         }
         val clip = withTimeoutOrNull(RECORD_TIMEOUT_MS) {
@@ -374,7 +374,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         }
         return when {
             clip == null -> {
-                message("The Pi didn't send a clip")
+                message("The hub didn't send a clip")
                 null
             }
             clip.error != null || clip.name == null -> {

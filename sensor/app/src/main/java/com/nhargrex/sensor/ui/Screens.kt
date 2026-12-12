@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -167,7 +169,7 @@ private fun titleOf(screen: Screen, ui: UiState): String {
             site.devices.firstOrNull { it.id == screen.id }
                 ?.let { whose(screen.owner, "${site.place(it.location).name} · ${it.name}") }
         } ?: ""
-        is Screen.Pi -> whose(screen.owner, ui.site(screen.owner)?.hub?.name ?: "Raspberry Pi")
+        is Screen.Pi -> whose(screen.owner, ui.site(screen.owner)?.hub?.name ?: "Hub")
     }
 }
 
@@ -225,12 +227,12 @@ private fun HomeScreen(ui: UiState, onRefresh: () -> Unit, onOpen: (Screen) -> U
                     }
                 }
                 item(key = "system-${site.owner}") {
-                    Tile(Icons.Filled.Memory, "System", piLook(site)) { onOpen(Screen.Pi(site.owner)) }
+                    Tile(Icons.Filled.Memory, "System", listOf(piLook(site))) { onOpen(Screen.Pi(site.owner)) }
                 }
                 items(site.places, key = { "${site.owner}-${it.id}" }) { place ->
-                    // a location with a barometer shows its pressure and trend arrow
-                    val pressure = site.devicesAt(place.id).firstNotNullOfOrNull { pressureWithArrow(it) }
-                    Tile(placeIcon(place), place.name, status = null, subtitle = pressure) {
+                    // how many of its sensors are online and offline, and any alert as an icon by its name
+                    val devices = site.devicesAt(place.id)
+                    Tile(placeIcon(place), place.name, placeLooks(devices), placeAlerts(devices)) {
                         onOpen(Screen.Location(site.owner, place.id))
                     }
                 }
@@ -240,28 +242,51 @@ private fun HomeScreen(ui: UiState, onRefresh: () -> Unit, onOpen: (Screen) -> U
 }
 
 private fun piLook(site: Site): Look = when (site.piStatus) {
-    PiStatus.Online -> Look("Pi online", OK)
+    PiStatus.Online -> Look("Hub online", OK)
     PiStatus.Checking -> Look("Checking…", UNKNOWN)
-    PiStatus.NotResponding -> Look("Pi not responding", BAD)
+    PiStatus.NotResponding -> Look("Hub not responding", BAD)
     PiStatus.NoConnection -> Look("No connection (phone offline?)", WARN)
     PiStatus.Unknown -> Look("Pull down to check", UNKNOWN)
 }
 
+/** A home-screen card: an icon, a title, a status line each (a coloured dot and text), then a line
+ *  for each active alert (a thermometer, red too hot or blue too cold, and the temperature). At
+ *  least 96 dp high, taller when there are more lines. */
 @Composable
-private fun Tile(icon: ImageVector, title: String, status: Look?, subtitle: String? = null, onClick: () -> Unit) {
+private fun Tile(
+    icon: ImageVector,
+    title: String,
+    statuses: List<Look>,
+    alerts: List<ActiveAlert> = emptyList(),
+    onClick: () -> Unit,
+) {
     Card(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().height(96.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp),
         shape = RoundedCornerShape(16.dp),
         elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
     ) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 96.dp).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
             Spacer(Modifier.width(20.dp))
             Column {
                 Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (status != null) StatusLine(status)
-                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium)
+                for (look in statuses) StatusLine(look)
+                for (a in alerts) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Thermostat,
+                            contentDescription = if (a.hot) "Too hot" else "Too cold",
+                            tint = if (a.hot) BAD else COLD,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(a.temp, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
             }
         }
     }
@@ -331,7 +356,7 @@ private fun CameraControls(d: Device, vm: SensorViewModel, onPlayClip: (String) 
     val progress = when {
         recordingAsked && recordingNow -> "Recording…"
         recordingAsked && sawRecording -> "Uploading…"
-        recordingAsked -> "Asking the Pi…"
+        recordingAsked -> "Asking the hub…"
         opening -> "Getting the clip…"
         recordingNow -> "Recording…"
         else -> null
@@ -414,11 +439,29 @@ private fun DeviceCard(d: Device, onClick: () -> Unit, extra: @Composable () -> 
                     Text(pressureTrendText(it), style = MaterialTheme.typography.bodySmall)
                 }
             }
-            alertText(d)?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = BAD, fontWeight = FontWeight.Bold) }
+            AlertLine(d)
             extra()
             Spacer(Modifier.height(4.dp))
             StatusLine(deviceLook(d), statusExtra(d))
         }
+    }
+}
+
+/** A sensor's active alert: a thermometer (red too hot, blue too cold) and the threshold it's beyond. */
+@Composable
+private fun AlertLine(d: Device) {
+    val a = d.alert ?: return
+    val hot = a.state == "high"
+    if (!hot && a.state != "low") return
+    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            Icons.Filled.Thermostat,
+            contentDescription = if (hot) "Too hot" else "Too cold",
+            tint = if (hot) BAD else COLD,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(if (hot) "above ${degrees(a.highF)}" else "below ${degrees(a.lowF)}", style = MaterialTheme.typography.bodyLarge)
     }
 }
 
@@ -557,7 +600,7 @@ private fun AlertsSection(owner: String, d: Device, vm: SensorViewModel) {
     Section("Alerts") {
         Text(
             "A notification when it goes below ${degrees(a.lowF)} or above ${degrees(a.highF)}, and again " +
-                "when it's back." + if (a.custom) "" else " These are the Pi's defaults.",
+                "when it's back." + if (a.custom) "" else " These are the hub's defaults.",
             style = MaterialTheme.typography.bodyMedium,
         )
         alertText(d)?.let {
@@ -737,17 +780,17 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
                 ) {
                     Icon(Icons.Filled.RestartAlt, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Reboot the Pi")
+                    Text("Reboot the hub")
                 }
             }
-            Text("Pull down to check the Pi again.", style = MaterialTheme.typography.bodySmall)
+            Text("Pull down to check the hub again.", style = MaterialTheme.typography.bodySmall)
         }
     }
 
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("Reboot the Pi?") },
+            title = { Text("Reboot the hub?") },
             text = { Text("The sensors stop reporting for a minute or two while it restarts.") },
             confirmButton = { TextButton(onClick = { confirm = false; onReboot() }) { Text("Reboot") } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
@@ -791,7 +834,7 @@ private fun SharingScreen(ui: UiState, vm: SensorViewModel) {
             Text(
                 "They sign in to this app with that Google account and see your sensors, their history " +
                     "and alerts, and can change alert levels. They can't see camera clips, record, " +
-                    "reboot your Pi or share it with anyone else.",
+                    "reboot your hub or share it with anyone else.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
