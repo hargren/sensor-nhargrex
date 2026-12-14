@@ -305,7 +305,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 match event {
                     FirestoreListenEvent::DocumentChange(ref doc_change) => {
                         if let Some(doc) = &doc_change.document {
-                            let sensor_refresh_request: SensorRefreshRequestObject = FirestoreDb::deserialize_doc_to::<SensorRefreshRequestObject>(doc).expect("Deserialized object");
+                            // The listener sees the whole collection, i.e. every user's requests
+                            // (other people's hubs, e.g. az-hub, have their own documents): act
+                            // only on this Pi's owner's, or one person's Reboot reboots every Pi.
+                            let own_doc = format!("/{}/{}", SENSORS_REFRESH_REQUEST_COLLECTION, v_user);
+                            if !doc.name.ends_with(&own_doc) {
+                                log::debug!("Ignored a request in another user's document");
+                                return Ok(());
+                            }
+                            let sensor_refresh_request: SensorRefreshRequestObject = match FirestoreDb::deserialize_doc_to::<SensorRefreshRequestObject>(doc) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    log::warn!("Ignored a request that isn't r_ts/r_cmd: {:?}", e);
+                                    return Ok(());
+                                }
+                            };
                             log::info!("Recevied: {sensor_refresh_request:?} r_ts={}, r_cmd={}", sensor_refresh_request.r_ts, sensor_refresh_request.r_cmd);
                             let delta_ts = (Utc.timestamp_opt(sensor_refresh_request.r_ts as i64, 0).unwrap() - Utc::now()).num_seconds();
                             log::info!("Time delta of refresh request: delta={}s", delta_ts);
