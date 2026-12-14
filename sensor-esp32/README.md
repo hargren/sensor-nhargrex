@@ -40,9 +40,10 @@ On the N16R8 avoid GPIO35-37 (used by the PSRAM) and the strapping pins 0, 3, 45
 
 ## Settings
 
-`cfg.toml` (git-ignored; copy `cfg.toml.example`) holds the Wi-Fi network (2.4 GHz only) and the
+`cfg.toml` (git-ignored; copy `cfg.toml.example`) holds the Wi-Fi networks (2.4 GHz only) and the
 MQTT password (on the Pi in `~/.config/mqtt/basement.env`). `build.rs` compiles them in, so rebuild
-and reflash after changing them.
+and reflash after changing them. With more than one network (`wifi = [...]`), the board scans each
+time it connects and joins the strongest one in range, so it can move between places.
 
 `mqtt_url` can name the hub instead of giving its address, e.g. `mqtt://az-hub.local:1883`: the
 board looks the name up by mDNS (the hub runs avahi), so it works on whatever network the hub is

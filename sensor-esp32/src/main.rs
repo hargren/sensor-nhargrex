@@ -37,8 +37,6 @@ use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configura
 
 /// Settings from cfg.toml, compiled in by build.rs (defaults are there too).
 struct Config {
-    wifi_ssid: &'static str,
-    wifi_psk: &'static str,
     mqtt_url: &'static str,
     mqtt_user: &'static str,
     mqtt_pass: &'static str,
@@ -47,8 +45,6 @@ struct Config {
 }
 
 const CONFIG: Config = Config {
-    wifi_ssid: env!("CFG_WIFI_SSID"),
-    wifi_psk: env!("CFG_WIFI_PSK"),
     mqtt_url: env!("CFG_MQTT_URL"),
     mqtt_user: env!("CFG_MQTT_USER"),
     mqtt_pass: env!("CFG_MQTT_PASS"),
@@ -66,6 +62,9 @@ const fn parse_u64(s: &str) -> u64 {
     }
     n
 }
+
+// WIFI_NETWORKS: the (ssid, psk) pairs from cfg.toml, written by build.rs.
+include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
 const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
 /// Restart the board if Wi-Fi stays down this long (a fresh start usually fixes a stuck radio).
@@ -106,12 +105,8 @@ fn main() -> Result<()> {
 
     // --- Wi-Fi (failure is not fatal: readings are still logged, and it keeps retrying)
     let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs))?, sysloop)?;
-    wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: CONFIG.wifi_ssid.try_into().map_err(|_| anyhow!("wifi_ssid is too long"))?,
-        password: CONFIG.wifi_psk.try_into().map_err(|_| anyhow!("wifi_psk is too long"))?,
-        auth_method: if CONFIG.wifi_psk.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
-        ..Default::default()
-    }))?;
+    let (ssid, psk) = WIFI_NETWORKS.first().copied().unwrap_or(("", ""));
+    wifi.set_configuration(&client_config(ssid, psk)?)?;
     // The name the board shows under in the router's client list: sensor-<device>.
     let hostname = CString::new(format!("sensor-{}", CONFIG.device))?;
     if let Err(e) = esp!(unsafe { esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), hostname.as_ptr()) }) {
@@ -120,8 +115,8 @@ fn main() -> Result<()> {
     wifi.start()?;
     let mac = wifi.wifi().sta_netif().get_mac()?.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
     log::info!("Wi-Fi MAC {mac}");
-    if CONFIG.wifi_ssid.is_empty() {
-        log::warn!("No wifi_ssid in cfg.toml: logging readings only");
+    if WIFI_NETWORKS.is_empty() {
+        log::warn!("No Wi-Fi networks in cfg.toml: logging readings only");
     } else if let Err(e) = connect_wifi(&mut wifi) {
         log::warn!("Wi-Fi: {e}; will retry");
     }
@@ -155,7 +150,7 @@ fn main() -> Result<()> {
     let mut published_status: Option<String> = None; // what it says on the broker
     loop {
         // Wi-Fi: reconnect if it dropped; restart the board if it stays down.
-        if !CONFIG.wifi_ssid.is_empty() && !wifi.is_connected().unwrap_or(false) {
+        if !WIFI_NETWORKS.is_empty() && !wifi.is_connected().unwrap_or(false) {
             let since = *wifi_down_since.get_or_insert_with(Instant::now);
             if since.elapsed() > WIFI_RESTART_AFTER {
                 log::error!("Wi-Fi down for {} s: restarting", since.elapsed().as_secs());
@@ -256,12 +251,60 @@ fn main() -> Result<()> {
     }
 }
 
+fn client_config(ssid: &str, psk: &str) -> Result<Configuration> {
+    Ok(Configuration::Client(ClientConfiguration {
+        ssid: ssid.try_into().map_err(|_| anyhow!("Wi-Fi name '{ssid}' is too long"))?,
+        password: psk.try_into().map_err(|_| anyhow!("Wi-Fi password for '{ssid}' is too long"))?,
+        auth_method: if psk.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
+        ..Default::default()
+    }))
+}
+
+/// Join the strongest configured network in range (or, if a scan finds none of them, try each in
+/// the order cfg.toml lists them: a network may not answer scans).
 fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
-    wifi.connect()?;
-    wifi.wait_netif_up()?;
-    let ip = wifi.wifi().sta_netif().get_ip_info()?;
-    log::info!("Wi-Fi connected to '{}', IP {}", CONFIG.wifi_ssid, ip.ip);
-    Ok(())
+    let mut last = anyhow!("no Wi-Fi networks in cfg.toml");
+    for (ssid, psk) in wifi_candidates(wifi) {
+        wifi.set_configuration(&client_config(ssid, psk)?)?;
+        match wifi.connect().and_then(|()| wifi.wait_netif_up()) {
+            Ok(()) => {
+                let ip = wifi.wifi().sta_netif().get_ip_info()?;
+                log::info!("Wi-Fi connected to '{ssid}', IP {}", ip.ip);
+                return Ok(());
+            }
+            Err(e) => {
+                log::warn!("Wi-Fi '{ssid}': {e}");
+                let _ = wifi.disconnect();
+                last = anyhow!("couldn't join '{ssid}': {e}");
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The configured networks to try, strongest signal first.
+fn wifi_candidates(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Vec<(&'static str, &'static str)> {
+    if WIFI_NETWORKS.len() < 2 {
+        return WIFI_NETWORKS.to_vec();
+    }
+    let found = match wifi.scan() {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("Wi-Fi scan: {e}");
+            return WIFI_NETWORKS.to_vec();
+        }
+    };
+    let mut seen: Vec<(i8, (&'static str, &'static str))> = WIFI_NETWORKS
+        .iter()
+        .filter_map(|&n| found.iter().filter(|ap| ap.ssid.as_str() == n.0).map(|ap| ap.signal_strength).max().map(|rssi| (rssi, n)))
+        .collect();
+    if seen.is_empty() {
+        log::warn!("Wi-Fi scan: none of the {} configured networks in range", WIFI_NETWORKS.len());
+        return WIFI_NETWORKS.to_vec();
+    }
+    seen.sort_by(|a, b| b.0.cmp(&a.0));
+    log::info!("Wi-Fi in range: {}", seen.iter().map(|(r, n)| format!("'{}' {r} dBm", n.0)).collect::<Vec<_>>().join(", "));
+    seen.into_iter().map(|(_, n)| n).collect()
 }
 
 /// Host and port from mqtt_url, e.g. "mqtt://az-hub.local:1883" -> ("az-hub.local", 1883).

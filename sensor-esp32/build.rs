@@ -18,13 +18,12 @@ fn settings() {
         Some(_) => panic!("cfg.toml: [sensor-esp32] must be a section"),
         None => toml::Table::new(),
     };
-    let known = ["wifi_ssid", "wifi_psk", "mqtt_url", "mqtt_user", "mqtt_pass", "device", "interval_s"];
+    let known = ["wifi_ssid", "wifi_psk", "wifi", "mqtt_url", "mqtt_user", "mqtt_pass", "device", "interval_s"];
     if let Some(k) = section.keys().find(|k| !known.contains(&k.as_str())) {
         panic!("cfg.toml: unknown setting '{k}'");
     }
+    wifi_networks(&section);
     for (key, default) in [
-        ("wifi_ssid", ""),
-        ("wifi_psk", ""),
         ("mqtt_url", "mqtt://192.168.1.238:1883"),
         ("mqtt_user", "basement"),
         ("mqtt_pass", ""),
@@ -39,4 +38,43 @@ fn settings() {
         };
         println!("cargo:rustc-env=CFG_{}={}", key.to_uppercase(), value);
     }
+}
+
+/// The Wi-Fi networks the board may join: wifi_ssid/wifi_psk (if set) first, then each entry of
+/// `wifi = [{ ssid = "...", psk = "..." }, ...]`. Written to OUT_DIR/wifi_networks.rs as
+/// WIFI_NETWORKS, a list of (ssid, psk).
+fn wifi_networks(section: &toml::Table) {
+    let text = |key: &str, v: Option<&toml::Value>| match v {
+        None => String::new(),
+        Some(toml::Value::String(s)) => s.clone(),
+        Some(_) => panic!("cfg.toml: '{key}' must be text"),
+    };
+    let mut networks = Vec::new();
+    let ssid = text("wifi_ssid", section.get("wifi_ssid"));
+    if !ssid.is_empty() {
+        networks.push((ssid, text("wifi_psk", section.get("wifi_psk"))));
+    }
+    match section.get("wifi") {
+        None => {}
+        Some(toml::Value::Array(list)) => {
+            for entry in list {
+                let toml::Value::Table(t) = entry else { panic!("cfg.toml: each 'wifi' entry must be {{ ssid = \"...\", psk = \"...\" }}") };
+                if let Some(k) = t.keys().find(|k| *k != "ssid" && *k != "psk") {
+                    panic!("cfg.toml: unknown 'wifi' setting '{k}'");
+                }
+                networks.push((text("ssid", t.get("ssid")), text("psk", t.get("psk"))));
+            }
+        }
+        Some(_) => panic!("cfg.toml: 'wifi' must be a list"),
+    }
+    for (ssid, psk) in &networks {
+        assert!(!ssid.is_empty() && ssid.len() <= 32, "cfg.toml: Wi-Fi name '{ssid}' must be 1-32 bytes");
+        assert!(psk.is_empty() || (8..=64).contains(&psk.len()), "cfg.toml: the password for '{ssid}' must be 8-64 characters");
+        if networks.iter().filter(|(s, _)| s == ssid).count() > 1 {
+            panic!("cfg.toml: Wi-Fi '{ssid}' is listed twice");
+        }
+    }
+    let items: Vec<String> = networks.iter().map(|(s, p)| format!("({s:?}, {p:?})")).collect();
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("wifi_networks.rs");
+    std::fs::write(out, format!("const WIFI_NETWORKS: &[(&str, &str)] = &[{}];\n", items.join(", "))).unwrap();
 }

@@ -3,6 +3,11 @@
 [sensor-esp32]
 wifi_ssid = ""
 wifi_psk = ""
+# Optional: more networks (e.g. for a board that moves between places). At connect time the board
+# scans and joins the strongest of all the configured networks that's in range.
+# wifi = [
+#   { ssid = "", psk = "" },
+# ]
 mqtt_url = "mqtt://192.168.1.238:1883"  # or the hub by name, e.g. "mqtt://az-hub.local:1883" (mDNS)
 mqtt_user = "basement"
 mqtt_pass = ""          # on the Pi: ~/.config/mqtt/basement.env
