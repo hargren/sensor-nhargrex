@@ -51,8 +51,13 @@ free allowance is 20,000 writes a day.)
 **Refresh.** When the app opens it writes `sensorsRefreshRequest/<uid>` (`r_ts`, `r_cmd: 1`), which
 the door service already answers. The bridge answers too: it writes the latest reading and status
 to every device document and sets `hubs/<hub>.answered` to the request's `r_ts`, so the app can tell
-the bridge (and so the Pi) is alive. Requests more than 15 s old and `r_cmd: 3` (reboot, the door
-service's job) are ignored.
+the bridge (and so the Pi) is alive. Requests more than 15 s old are ignored.
+
+**Reboot.** The app's "Reboot the hub" writes `r_cmd: 3` (only the owner may). Where a door service
+runs (the Pi 4) it reboots the Pi and the bridge ignores the request; on a hub without one (az-hub)
+set `reboot = true` in the config and the bridge reboots it (`sudo -n /usr/sbin/reboot`, so the
+hub's user needs passwordless sudo). It notes the request in its state file before rebooting, so a
+request is acted on once only, even if the phone's clock is ahead.
 
 **Alerts.** A sensor's `temp_f` is checked against its thresholds at every live reading: the
 config's `[alerts]` (`low_f = 32`, `high_f = 110` unless set), or the device's own from the app

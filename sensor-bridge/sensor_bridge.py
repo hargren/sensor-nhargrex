@@ -227,6 +227,17 @@ class Notifier:
         ))
 
 
+def reboot_hub() -> None:
+    """Reboots this computer (the app's "Reboot the hub", on a hub with no door service). The service
+    runs as the hub's user, which may run reboot through sudo without a password."""
+    try:
+        out = subprocess.run(["sudo", "-n", "/usr/sbin/reboot"], capture_output=True, text=True, timeout=30)
+        if out.returncode != 0:
+            log.error("reboot failed: %s", out.stderr.strip() or out.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("reboot failed: %s", e)
+
+
 def save_state(path: Path, bridge: Bridge) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,6 +273,8 @@ def main() -> int:
         raise SystemExit("no uid: set uid in the config file or GOOGLE_USER_ID")
     creds = read_env_file(Path(cfg.get("mqtt_env", "~/.config/mqtt/bridge.env")).expanduser())
     services = cfg.get("services", ["mosquitto", "sensor-nhargrex", "sensor-bridge"])
+    # Reboot the hub when the app asks (r_cmd 3): only where no door service does it (az-hub).
+    reboots = cfg.get("reboot", False) is True
 
     now = utcnow()
     bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Hub"), now,
@@ -328,6 +341,16 @@ def main() -> int:
                     if bridge.wants_refresh(r_ts, r_cmd, now):
                         log.info("answering refresh request %s", r_ts)
                         writes += bridge.on_refresh(r_ts, now, lambda: system_info(services))
+                    elif reboots and bridge.wants_reboot(r_ts, r_cmd, now):
+                        bridge.on_reboot(r_ts)
+                        if args.dry_run:
+                            log.info("dry run: would reboot the hub (request %s)", r_ts)
+                            continue
+                        log.info("rebooting the hub (request %s)", r_ts)
+                        save_state(args.state, bridge)  # first, so this request is never acted on again
+                        store.commit(writes)
+                        writes = []
+                        reboot_hub()  # systemd then stops the bridge (which saves and says "stopping")
                 elif ev[0] == "alert_settings":
                     log.info("alert settings from the app: %s", ev[1])
                     writes += bridge.set_alert_settings(ev[1], now)

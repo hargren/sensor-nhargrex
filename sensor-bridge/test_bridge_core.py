@@ -470,10 +470,41 @@ class Refresh(BridgeTest):
     def test_ignored(self):
         now = T0
         r_ts = int(now.timestamp())
-        self.assertFalse(self.b.wants_refresh(r_ts, 3, now))  # reboot: the door service's job
+        self.assertFalse(self.b.wants_refresh(r_ts, 3, now))  # reboot: not a refresh
         self.assertFalse(self.b.wants_refresh(r_ts - 20, 1, now))  # too old (e.g. left over at start)
         self.assertFalse(self.b.wants_refresh(None, 1, now))
         self.assertFalse(self.b.wants_refresh(True, 1, now))
+
+
+class Reboot(BridgeTest):
+    def test_new_request(self):
+        now = T0
+        r_ts = int(now.timestamp()) - 2
+        self.assertTrue(self.b.wants_reboot(r_ts, 3, now))
+        self.b.on_reboot(r_ts)
+        self.assertFalse(self.b.wants_reboot(r_ts, 3, now))  # acted on already
+        self.assertTrue(self.b.wants_reboot(r_ts + 1, 3, now))  # a newer one
+
+    def test_ignored(self):
+        now = T0
+        r_ts = int(now.timestamp())
+        self.assertFalse(self.b.wants_reboot(r_ts, 1, now))  # a refresh
+        self.assertFalse(self.b.wants_reboot(r_ts, 0, now))
+        self.assertFalse(self.b.wants_reboot(r_ts - 20, 3, now))  # too old: left over from before a restart
+        self.assertFalse(self.b.wants_reboot(None, 3, now))
+        self.assertFalse(self.b.wants_reboot(True, 3, now))
+
+    def test_no_reboot_loop_after_restart(self):
+        # The phone's clock may be ahead, so after the reboot the request can still look new: the
+        # state file remembers it was acted on.
+        now = T0
+        r_ts = int(now.timestamp()) + 50
+        self.assertTrue(self.b.wants_reboot(r_ts, 3, now))
+        self.b.on_reboot(r_ts)
+        state = json.loads(json.dumps(self.b.save_state()))
+        after = Bridge("uid1", "pi", "Hub", now + timedelta(seconds=40))
+        after.load_state(state, now + timedelta(seconds=40))
+        self.assertFalse(after.wants_reboot(r_ts, 3, now + timedelta(seconds=40)))
 
     def test_device_without_live_reading_is_left_alone(self):
         self.feed("home/basement/climate/state", reading(), T0, retained=True)

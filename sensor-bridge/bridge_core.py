@@ -31,8 +31,10 @@ from typing import Callable
 STALE_AFTER = timedelta(minutes=10)  # no reading for this long while the board is online: "stale"
 REFRESH_MAX_AGE_S = 15  # ignore refresh requests older than this (as the door service does)
 # sensorsRefreshRequest r_cmd: 1 = status (what the app sends when it opens), 0 = refresh and notify.
-# 3 = reboot is the door service's job.
 REFRESH_CMDS = (0, 1)
+# 3 = reboot the hub: the door service's job where there is one (the Pi 4), else the bridge's if its
+# config says reboot = true (az-hub).
+REBOOT_CMD = 3
 # Readings that are events rather than measurements: the device document is written whenever one
 # changes (a door opening, the camera starting to record), not just on status changes and refreshes.
 WRITE_ON_CHANGE = {"open", "recording"}
@@ -201,6 +203,9 @@ class Bridge:
         # device id -> start of a completed hour -> {measurement: [min, max]}, for the last 24 hours
         self.ranges: dict[str, dict[datetime, dict[str, list]]] = {}
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
+        # r_ts of the last reboot request acted on: kept in the state file, so a request is never
+        # acted on twice (no reboot loop, whatever the phone's clock says)
+        self.rebooted: int | float | None = None
         # The alert thresholds: the config's [alerts] for every device, and devices' own from the app
         self.alert_defaults = _thresholds(alerts or {}) or dict(ALERT_DEFAULTS)
         self.alert_settings: dict[str, dict] = {}  # device id -> {"low_f", "high_f"}
@@ -316,6 +321,18 @@ class Bridge:
         age = now.timestamp() - r_ts
         return -60 <= age <= REFRESH_MAX_AGE_S and r_ts != self.answered
 
+    def wants_reboot(self, r_ts, r_cmd, now: datetime) -> bool:
+        """Whether a sensorsRefreshRequest document is a new reboot request to act on (the caller checks
+        that this hub reboots itself). Only the owner can send one (Firestore rules)."""
+        if r_cmd != REBOOT_CMD or isinstance(r_ts, bool) or not isinstance(r_ts, (int, float)):
+            return False
+        age = now.timestamp() - r_ts
+        return -60 <= age <= REFRESH_MAX_AGE_S and r_ts != self.rebooted
+
+    def on_reboot(self, r_ts) -> None:
+        """Notes a reboot request as acted on; save the state before rebooting."""
+        self.rebooted = r_ts
+
     def on_refresh(self, r_ts, now: datetime, system: Callable[[], dict]) -> list[Write]:
         """Answer a refresh request: the hub document echoes r_ts, so the app knows the bridge is
         alive, and every device document gets its latest reading."""
@@ -381,7 +398,7 @@ class Bridge:
             for d in self.devices.values() if d.alert is not None
         })
         return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json,
-                "ranges": ranges_json, "alerts": alerts}
+                "ranges": ranges_json, "alerts": alerts, "rebooted": self.rebooted}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
         """Restores hours in progress (an hour that ended while the bridge was stopped is written now),
@@ -410,6 +427,9 @@ class Bridge:
         for dev_id, saved in state.get("alerts", {}).items():
             if saved.get("state") in ("normal", "high", "low"):
                 self.pending_alerts[dev_id] = saved
+        rebooted = state.get("rebooted")
+        if isinstance(rebooted, (int, float)) and not isinstance(rebooted, bool):
+            self.rebooted = rebooted
         return writes
 
     # ----- internals
