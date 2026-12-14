@@ -1,6 +1,7 @@
-//! Basement sensor board: an ESP32-S3 with a BME280 (temperature, humidity, pressure) on I2C,
-//! publishing to the Raspberry Pi's Mosquitto broker every `interval_s` seconds for sensor-bridge
-//! (see sensor-bridge/README.md). <board> is cfg.toml's `device`, e.g. basement.
+//! Sensor board: an ESP32-S3 with a BME280 (temperature, humidity, pressure) on I2C, publishing to
+//! a hub's Mosquitto broker every `interval_s` seconds for sensor-bridge (see sensor-bridge/README.md).
+//! <board> is cfg.toml's `device`, e.g. basement or garage. The broker can be given by name
+//! (e.g. mqtt://az-hub.local:1883, found by mDNS), so the board works on any network the hub is on.
 //!
 //! Topics (all retained, so a new subscriber gets the latest straight away):
 //!   home/<board>/status          "online", or "offline" (sent by the broker if the board vanishes)
@@ -12,22 +13,26 @@
 //! Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own. The
 //! board keeps running without the sensor: it reports the error and keeps looking for it.
 
+use std::ffi::CString;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use bme280::i2c::BME280;
+use bme280::Configuration as BmeConfig;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::hal::delay::{Delay, FreeRtos, BLOCK};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset::{restart, ResetReason};
 use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, LwtConfiguration, MqttClientConfiguration, QoS};
-use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::EspSntp;
-use esp_idf_svc::sys::{esp, esp_wifi_sta_get_ap_info, wifi_ap_record_t};
+use esp_idf_svc::sys::{esp, esp_netif_set_hostname, esp_wifi_sta_get_ap_info, wifi_ap_record_t};
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
 /// Settings from cfg.toml, compiled in by build.rs (defaults are there too).
@@ -70,6 +75,15 @@ const SENSOR_ERROR_AFTER: u32 = 3;
 /// Failed reads in a row, after the sensor had been working, before restarting the board (in case
 /// the I2C bus is stuck). A sensor that was never found doesn't restart the board.
 const SENSOR_RESTART_AFTER: u32 = 30;
+/// Exactly the same reading this many more times in a row means the sensor isn't measuring.
+const FROZEN_AFTER: u32 = 2;
+/// While the broker can't be reached, look its name up again this often (the hub's address may
+/// have changed, e.g. a new DHCP lease after a power cut).
+const BROKER_RECHECK: Duration = Duration::from_secs(2 * 60);
+/// Where the broker's last known address is kept (NVS namespace and key), for when its name can't
+/// be looked up (mDNS can miss, e.g. while the hub is still starting after a power cut).
+const NVS_NAMESPACE: &str = "sensor";
+const NVS_BROKER_IP: &str = "broker_ip";
 
 fn main() -> Result<()> {
     // It is necessary to call this function once. Otherwise, some patches to the runtime
@@ -83,6 +97,8 @@ fn main() -> Result<()> {
     let p = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
+    let store = EspNvs::new(nvs.clone(), NVS_NAMESPACE, true)?;
+    let (broker_host, broker_port) = broker_host_port(CONFIG.mqtt_url)?;
 
     // --- Sensor: looked for on the first read, and again on every read until it's found
     let i2c = I2cDriver::new(p.i2c0, p.pins.gpio4, p.pins.gpio5, &I2cConfig::new().baudrate(100.kHz().into()))?;
@@ -96,6 +112,11 @@ fn main() -> Result<()> {
         auth_method: if CONFIG.wifi_psk.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
         ..Default::default()
     }))?;
+    // The name the board shows under in the router's client list: sensor-<device>.
+    let hostname = CString::new(format!("sensor-{}", CONFIG.device))?;
+    if let Err(e) = esp!(unsafe { esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), hostname.as_ptr()) }) {
+        log::warn!("Hostname: {e}");
+    }
     wifi.start()?;
     let mac = wifi.wifi().sta_netif().get_mac()?.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
     log::info!("Wi-Fi MAC {mac}");
@@ -108,45 +129,19 @@ fn main() -> Result<()> {
     // --- Clock (SNTP), so readings carry the time they were taken once it's set
     let _sntp = EspSntp::new_default().map_err(|e| log::warn!("SNTP: {e}")).ok();
 
-    // --- MQTT (the client reconnects by itself; `connected` tracks its state)
+    // --- MQTT. The broker is found by name (mqtt_url's host, e.g. az-hub.local, looked up by mDNS),
+    // or its last known address if the name can't be found. The client is made once the broker's
+    // address is known, and made again if the address changes; otherwise it reconnects by itself.
     let base = format!("home/{}", CONFIG.device);
     let status_topic = format!("{base}/status");
     let info_topic = format!("{base}/info");
     let state_topic = format!("{base}/climate/state");
     let sensor_status_topic = format!("{base}/climate/status");
     let connected = Arc::new(AtomicBool::new(false));
-    let flag = connected.clone();
-    let mut mqtt = EspMqttClient::new_cb(
-        CONFIG.mqtt_url,
-        &MqttClientConfiguration {
-            client_id: Some(CONFIG.device),
-            username: Some(CONFIG.mqtt_user),
-            password: Some(CONFIG.mqtt_pass),
-            lwt: Some(LwtConfiguration { topic: &status_topic, payload: b"offline", qos: QoS::AtLeastOnce, retain: true }),
-            keep_alive_interval: Some(Duration::from_secs(30)),
-            reconnect_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
-        move |event| match event.payload() {
-            EventPayload::Connected(_) => {
-                log::info!("MQTT connected");
-                flag.store(true, Ordering::SeqCst);
-            }
-            EventPayload::Disconnected => {
-                log::warn!("MQTT disconnected");
-                flag.store(false, Ordering::SeqCst);
-            }
-            EventPayload::Error(e) => log::warn!("MQTT error: {e:?}"),
-            _ => {}
-        },
-    )?;
-    // Give the first connection a moment, so the first reading is published rather than only logged.
-    for _ in 0..20 {
-        if connected.load(Ordering::SeqCst) {
-            break;
-        }
-        FreeRtos::delay_ms(500);
-    }
+    let mut mqtt: Option<EspMqttClient<'static>> = None;
+    let mut broker_ip: Option<Ipv4Addr> = None; // the address the client uses
+    let mut broker_down_since: Option<Instant> = None;
+    let mut broker_checked: Option<Instant> = None;
 
     let mut announced = false;
     let mut wifi_down_since: Option<Instant> = None;
@@ -168,6 +163,41 @@ fn main() -> Result<()> {
             }
         }
 
+        // Broker: find it when there's no client yet, and look again while it can't be reached.
+        if connected.load(Ordering::SeqCst) {
+            broker_down_since = None;
+        } else {
+            broker_down_since.get_or_insert_with(Instant::now);
+        }
+        let recheck = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() >= BROKER_RECHECK);
+        let look = mqtt.is_none()
+            || (recheck(broker_down_since) && (broker_checked.is_none() || recheck(broker_checked)));
+        if look && wifi.is_connected().unwrap_or(false) {
+            broker_checked = Some(Instant::now());
+            match find_broker(broker_host, broker_port, &store) {
+                Some(ip) if mqtt.is_none() || broker_ip != Some(ip) => {
+                    mqtt = None; // the old client (if any) goes first
+                    match new_mqtt(ip, broker_port, &connected, &status_topic) {
+                        Ok(client) => {
+                            mqtt = Some(client);
+                            broker_ip = Some(ip);
+                            announced = false; // a new session: say "online" and send the info again
+                            // A moment to connect, so this reading is published rather than only logged.
+                            for _ in 0..20 {
+                                if connected.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                FreeRtos::delay_ms(500);
+                            }
+                        }
+                        Err(e) => log::warn!("MQTT client: {e}"),
+                    }
+                }
+                Some(_) => {} // same address: the client keeps retrying by itself
+                None => log::warn!("No address for the broker yet; will look again"),
+            }
+        }
+
         // After every (re)connection: "online" (replacing the broker's "offline"), the board's
         // info, and the sensor status again.
         let up = connected.load(Ordering::SeqCst);
@@ -176,8 +206,7 @@ fn main() -> Result<()> {
             let info = format!(
                 r#"{{"mac":"{mac}","ip":"{ip}","firmware":"{FIRMWARE}","chip":"esp32s3","reset":"{reset}"}}"#
             );
-            announced = mqtt.publish(&status_topic, QoS::AtLeastOnce, true, b"online").is_ok()
-                && mqtt.publish(&info_topic, QoS::AtLeastOnce, true, info.as_bytes()).is_ok();
+            announced = publish(&mut mqtt, &status_topic, b"online") && publish(&mut mqtt, &info_topic, info.as_bytes());
             published_status = None;
         } else if !up {
             announced = false;
@@ -191,9 +220,7 @@ fn main() -> Result<()> {
                 let json = r.json(rssi(), started.elapsed().as_secs(), unix_time());
                 log::info!("{json}");
                 if up {
-                    if let Err(e) = mqtt.publish(&state_topic, QoS::AtLeastOnce, true, json.as_bytes()) {
-                        log::warn!("MQTT publish: {e:?}");
-                    }
+                    publish(&mut mqtt, &state_topic, json.as_bytes());
                 }
             }
             Err(e) => {
@@ -211,7 +238,7 @@ fn main() -> Result<()> {
 
         if up && sensor_status.is_some() && sensor_status != published_status {
             let status = sensor_status.clone().unwrap_or_default();
-            if mqtt.publish(&sensor_status_topic, QoS::AtLeastOnce, true, status.as_bytes()).is_ok() {
+            if publish(&mut mqtt, &sensor_status_topic, status.as_bytes()) {
                 log::info!("Climate status: {status}");
                 published_status = sensor_status.clone();
             }
@@ -227,6 +254,95 @@ fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
     let ip = wifi.wifi().sta_netif().get_ip_info()?;
     log::info!("Wi-Fi connected to '{}', IP {}", CONFIG.wifi_ssid, ip.ip);
     Ok(())
+}
+
+/// Host and port from mqtt_url, e.g. "mqtt://az-hub.local:1883" -> ("az-hub.local", 1883).
+fn broker_host_port(url: &'static str) -> Result<(&'static str, u16)> {
+    let rest = url.strip_prefix("mqtt://").ok_or_else(|| anyhow!("mqtt_url must start with mqtt://"))?;
+    let rest = rest.trim_end_matches('/');
+    Ok(match rest.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().map_err(|_| anyhow!("mqtt_url has a bad port"))?),
+        None => (rest, 1883),
+    })
+}
+
+/// The broker's address: the host itself if it's an IP address; otherwise its name looked up
+/// (names ending in .local by mDNS), remembered in NVS; or, if the lookup fails, the last one
+/// remembered.
+fn find_broker(host: &str, port: u16, store: &EspNvs<NvsDefault>) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    let mut buf = [0u8; 16];
+    let last: Option<Ipv4Addr> = store.get_str(NVS_BROKER_IP, &mut buf).ok().flatten().and_then(|s| s.parse().ok());
+    let found = match (host, port).to_socket_addrs() {
+        Ok(addrs) => addrs.filter_map(|a| if let SocketAddr::V4(v4) = a { Some(*v4.ip()) } else { None }).next(),
+        Err(e) => {
+            log::warn!("Can't find {host}: {e}");
+            None
+        }
+    };
+    match (found, last) {
+        (Some(ip), _) => {
+            log::info!("Found {host} at {ip}");
+            if last != Some(ip) {
+                if let Err(e) = store.set_str(NVS_BROKER_IP, &ip.to_string()) {
+                    log::warn!("Couldn't remember the broker's address: {e}");
+                }
+            }
+            Some(ip)
+        }
+        (None, Some(ip)) => {
+            log::warn!("Using {host}'s last known address, {ip}");
+            Some(ip)
+        }
+        (None, None) => None,
+    }
+}
+
+/// An MQTT client for the broker at this address. It reconnects by itself; `connected` follows
+/// its state. If the board vanishes, the broker publishes "offline" on `status_topic` (its will).
+fn new_mqtt(ip: Ipv4Addr, port: u16, connected: &Arc<AtomicBool>, status_topic: &str) -> Result<EspMqttClient<'static>> {
+    let url = format!("mqtt://{ip}:{port}");
+    log::info!("MQTT broker {url}");
+    connected.store(false, Ordering::SeqCst);
+    let flag = connected.clone();
+    Ok(EspMqttClient::new_cb(
+        &url,
+        &MqttClientConfiguration {
+            client_id: Some(CONFIG.device),
+            username: Some(CONFIG.mqtt_user),
+            password: Some(CONFIG.mqtt_pass),
+            lwt: Some(LwtConfiguration { topic: status_topic, payload: b"offline", qos: QoS::AtLeastOnce, retain: true }),
+            keep_alive_interval: Some(Duration::from_secs(30)),
+            reconnect_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        },
+        move |event| match event.payload() {
+            EventPayload::Connected(_) => {
+                log::info!("MQTT connected");
+                flag.store(true, Ordering::SeqCst);
+            }
+            EventPayload::Disconnected => {
+                log::warn!("MQTT disconnected");
+                flag.store(false, Ordering::SeqCst);
+            }
+            EventPayload::Error(e) => log::warn!("MQTT error: {e:?}"),
+            _ => {}
+        },
+    )?)
+}
+
+/// Publishes a retained message; false if there's no client or it failed.
+fn publish(mqtt: &mut Option<EspMqttClient<'static>>, topic: &str, data: &[u8]) -> bool {
+    let Some(client) = mqtt.as_mut() else { return false };
+    match client.publish(topic, QoS::AtLeastOnce, true, data) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("MQTT publish to {topic}: {e:?}");
+            false
+        }
+    }
 }
 
 /// Signal strength of the Wi-Fi connection in dBm (about -50 is great, below -80 is poor).
@@ -269,11 +385,14 @@ struct Climate {
     bme: Option<BME280<I2cDriver<'static>>>,
     ready: bool, // set up since it was found or last failed
     delay: Delay,
+    /// The last reading (temp, humidity, pressure) and how many in a row were exactly the same.
+    last: Option<(f32, f32, f32)>,
+    repeats: u32,
 }
 
 impl Climate {
     fn new(i2c: I2cDriver<'static>) -> Self {
-        Self { i2c: Some(i2c), bme: None, ready: false, delay: Delay::new_default() }
+        Self { i2c: Some(i2c), bme: None, ready: false, delay: Delay::new_default(), last: None, repeats: 0 }
     }
 
     fn read(&mut self) -> Result<Reading> {
@@ -284,11 +403,21 @@ impl Climate {
         }
         let bme = self.bme.as_mut().ok_or_else(|| anyhow!("no sensor"))?;
         if !self.ready {
-            bme.init(&mut self.delay).map_err(|e| anyhow!("BME280 setup failed ({e:?})"))?;
-            // The first measurement after a reset returns the chip's power-on register values
-            // (seen as 23.4 °C, 87 %, 673 hPa), so take one and throw it away.
+            // 1x oversampling, no filter (the driver's plain init() uses 16x pressure). A measurement
+            // then takes under 10 ms, well inside the 40 ms the driver waits before reading it.
+            // With 16x it takes 40-46 ms: the driver could read before it finished (getting the
+            // chip's power-on values: 23.4 °C, 87 %, 673 hPa on one chip), and a measure() that
+            // starts while one is still running soft-resets the chip, which clears the oversampling
+            // settings, so every later measurement is skipped and returns the power-on values for
+            // good: frozen readings (21.70 °C, 74.7 %, 696.9 hPa on another chip).
+            bme.init_with_config(&mut self.delay, BmeConfig::default())
+                .map_err(|e| anyhow!("BME280 setup failed ({e:?})"))?;
+            // A warm-up measurement, thrown away, then a pause so it has surely finished.
             let _ = bme.measure(&mut self.delay);
+            FreeRtos::delay_ms(100);
             self.ready = true;
+            self.last = None;
+            self.repeats = 0;
         }
         let m = match bme.measure(&mut self.delay) {
             Ok(m) => m,
@@ -297,6 +426,21 @@ impl Climate {
                 bail!("BME280 read failed ({e:?})");
             }
         };
+        // Frozen readings: a sensor that answers but doesn't measure returns the same values every
+        // time. Real air (and the sensor's own noise) never gives exactly the same temperature,
+        // humidity and pressure minute after minute, so that's a sensor error, not a reading; the
+        // sensor is set up again on the next read.
+        let values = (m.temperature, m.humidity, m.pressure);
+        if self.last == Some(values) {
+            self.repeats += 1;
+        } else {
+            self.last = Some(values);
+            self.repeats = 0;
+        }
+        if self.repeats >= FROZEN_AFTER {
+            self.ready = false;
+            bail!("BME280 readings frozen (the same {} times in a row): setting it up again", self.repeats + 1);
+        }
         let r = Reading { temp_c: m.temperature, humidity: m.humidity, pressure_hpa: m.pressure / 100.0 };
         // The BME280's working range: anything outside it is a bad read, not the weather.
         if !(-40.0..=85.0).contains(&r.temp_c)

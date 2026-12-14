@@ -3,7 +3,7 @@
 [sensor-esp32]
 wifi_ssid = ""
 wifi_psk = ""
-mqtt_url = "mqtt://192.168.1.238:1883"
+mqtt_url = "mqtt://192.168.1.238:1883"  # or the hub by name, e.g. "mqtt://az-hub.local:1883" (mDNS)
 mqtt_user = "basement"
 mqtt_pass = ""          # on the Pi: ~/.config/mqtt/basement.env
 device = "basement"     # topics home/<device>/state and home/<device>/status

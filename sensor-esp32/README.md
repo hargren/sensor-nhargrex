@@ -44,6 +44,12 @@ On the N16R8 avoid GPIO35-37 (used by the PSRAM) and the strapping pins 0, 3, 45
 MQTT password (on the Pi in `~/.config/mqtt/basement.env`). `build.rs` compiles them in, so rebuild
 and reflash after changing them.
 
+`mqtt_url` can name the hub instead of giving its address, e.g. `mqtt://az-hub.local:1883`: the
+board looks the name up by mDNS (the hub runs avahi), so it works on whatever network the hub is
+on. It remembers the address it found (in NVS) and uses it if a lookup fails, e.g. while the hub is
+still starting after a power cut; while the broker can't be reached it looks the name up again
+every 2 minutes, in case the hub got a new address.
+
 ## Build and flash (Windows, PowerShell)
 
 One-time tools: `rustup` (winget `Rustlang.Rustup`), `cargo install espup espflash ldproxy`,
@@ -58,7 +64,7 @@ cargo run              # flashes over USB (use the port marked UART) and shows t
 
 Build output goes to `C:\t\esp32` (set in `.cargo/config.toml`), not `target\`: ESP-IDF breaks on
 long Windows paths. The log shows the board's Wi-Fi MAC, its IP and every reading; it is named
-`sensor-basement` on the network.
+`sensor-<device>` on the network (e.g. `sensor-basement`).
 
 ## Behaviour
 
@@ -68,8 +74,12 @@ long Windows paths. The log shows the board's Wi-Fi MAC, its IP and every readin
   status says `error: ...`, and it keeps looking for the sensor every reading; `ok` again once it
   reads. After 30 failed reads in a row (about 30 minutes) of a sensor that had been working, it
   restarts, in case the I2C bus is stuck.
-- The first measurement after the sensor is set up is thrown away (it holds the chip's power-on
-  values), and readings outside the BME280's range count as failed reads.
+- The sensor runs at 1x oversampling with no filter, so a measurement takes under 10 ms. The
+  driver's default (16x pressure) takes 40-46 ms but the driver reads after 40 ms, which returned
+  the chip's power-on values and could leave it frozen on them (21.70 °C, 74.7 %, 696.9 hPa).
+- The first measurement after the sensor is set up is thrown away. Readings outside the BME280's
+  range count as failed reads, and so do readings exactly the same three times in a row (frozen;
+  the sensor is set up again).
 - Wi-Fi and MQTT reconnect by themselves; the board restarts if Wi-Fi stays down 10 minutes.
 - Power it from a plain 5 V USB charger or the PC. A USB-C socket on other equipment (an LED light)
   can carry 12-24 V and burnt out the first board.
