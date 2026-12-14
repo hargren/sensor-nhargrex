@@ -138,12 +138,16 @@ fn main() -> Result<()> {
     let state_topic = format!("{base}/climate/state");
     let sensor_status_topic = format!("{base}/climate/status");
     let connected = Arc::new(AtomicBool::new(false));
+    // Set on every (re)connection, by the client's callback: say "online" again then. The broker may
+    // have published the board's "offline" will meanwhile (e.g. its old session, after the hub
+    // restarted), and a reconnection can come and go between two readings unnoticed otherwise.
+    let announce = Arc::new(AtomicBool::new(false));
     let mut mqtt: Option<EspMqttClient<'static>> = None;
     let mut broker_ip: Option<Ipv4Addr> = None; // the address the client uses
     let mut broker_down_since: Option<Instant> = None;
     let mut broker_checked: Option<Instant> = None;
 
-    let mut announced = false;
+    let mut announce_again = false; // the last announcement failed: try at the next reading
     let mut wifi_down_since: Option<Instant> = None;
     let mut failures = 0;
     let mut ever_read = false;
@@ -177,11 +181,10 @@ fn main() -> Result<()> {
             match find_broker(broker_host, broker_port, &store) {
                 Some(ip) if mqtt.is_none() || broker_ip != Some(ip) => {
                     mqtt = None; // the old client (if any) goes first
-                    match new_mqtt(ip, broker_port, &connected, &status_topic) {
+                    match new_mqtt(ip, broker_port, &connected, &announce, &status_topic) {
                         Ok(client) => {
                             mqtt = Some(client);
                             broker_ip = Some(ip);
-                            announced = false; // a new session: say "online" and send the info again
                             // A moment to connect, so this reading is published rather than only logged.
                             for _ in 0..20 {
                                 if connected.load(Ordering::SeqCst) {
@@ -201,15 +204,14 @@ fn main() -> Result<()> {
         // After every (re)connection: "online" (replacing the broker's "offline"), the board's
         // info, and the sensor status again.
         let up = connected.load(Ordering::SeqCst);
-        if up && !announced {
+        if up && (announce.swap(false, Ordering::SeqCst) || announce_again) {
             let ip = wifi.wifi().sta_netif().get_ip_info().map(|i| i.ip.to_string()).unwrap_or_default();
             let info = format!(
                 r#"{{"mac":"{mac}","ip":"{ip}","firmware":"{FIRMWARE}","chip":"esp32s3","reset":"{reset}"}}"#
             );
-            announced = publish(&mut mqtt, &status_topic, b"online") && publish(&mut mqtt, &info_topic, info.as_bytes());
+            let ok = publish(&mut mqtt, &status_topic, b"online") && publish(&mut mqtt, &info_topic, info.as_bytes());
+            announce_again = !ok;
             published_status = None;
-        } else if !up {
-            announced = false;
         }
 
         match climate.read() {
@@ -244,7 +246,13 @@ fn main() -> Result<()> {
             }
         }
 
-        FreeRtos::delay_ms((CONFIG.interval_s * 1000) as u32);
+        // Wait for the next reading, but not past a (re)connection: announce at once.
+        for _ in 0..CONFIG.interval_s {
+            if announce.load(Ordering::SeqCst) {
+                break;
+            }
+            FreeRtos::delay_ms(1000);
+        }
     }
 }
 
@@ -302,11 +310,18 @@ fn find_broker(host: &str, port: u16, store: &EspNvs<NvsDefault>) -> Option<Ipv4
 
 /// An MQTT client for the broker at this address. It reconnects by itself; `connected` follows
 /// its state. If the board vanishes, the broker publishes "offline" on `status_topic` (its will).
-fn new_mqtt(ip: Ipv4Addr, port: u16, connected: &Arc<AtomicBool>, status_topic: &str) -> Result<EspMqttClient<'static>> {
+fn new_mqtt(
+    ip: Ipv4Addr,
+    port: u16,
+    connected: &Arc<AtomicBool>,
+    announce: &Arc<AtomicBool>,
+    status_topic: &str,
+) -> Result<EspMqttClient<'static>> {
     let url = format!("mqtt://{ip}:{port}");
     log::info!("MQTT broker {url}");
     connected.store(false, Ordering::SeqCst);
     let flag = connected.clone();
+    let announce = announce.clone();
     Ok(EspMqttClient::new_cb(
         &url,
         &MqttClientConfiguration {
@@ -322,6 +337,7 @@ fn new_mqtt(ip: Ipv4Addr, port: u16, connected: &Arc<AtomicBool>, status_topic: 
             EventPayload::Connected(_) => {
                 log::info!("MQTT connected");
                 flag.store(true, Ordering::SeqCst);
+                announce.store(true, Ordering::SeqCst);
             }
             EventPayload::Disconnected => {
                 log::warn!("MQTT disconnected");
