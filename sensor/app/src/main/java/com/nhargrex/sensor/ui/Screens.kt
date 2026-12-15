@@ -769,7 +769,9 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
             if (hub != null && hub.boards.isNotEmpty()) {
                 Section("Boards") {
                     for ((name, b) in hub.boards.toSortedMap()) {
-                        LabelValue(name, if (b.online == true) "online" else if (b.online == false) "offline" else "—")
+                        val state = if (b.online == true) "online" else if (b.online == false) "offline" else "—"
+                        val firmware = b.info["firmware"]?.takeIf { it.isNotBlank() }
+                        LabelValue(name, if (firmware != null) "$state · v$firmware" else state)
                     }
                 }
             }
