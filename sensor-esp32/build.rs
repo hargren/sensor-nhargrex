@@ -1,5 +1,6 @@
 fn main() {
     settings();
+    build_number();
     embuild::espidf::sysenv::output();
 }
 
@@ -77,4 +78,24 @@ fn wifi_networks(section: &toml::Table) {
     let items: Vec<String> = networks.iter().map(|(s, p)| format!("({s:?}, {p:?})")).collect();
     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("wifi_networks.rs");
     std::fs::write(out, format!("const WIFI_NETWORKS: &[(&str, &str)] = &[{}];\n", items.join(", "))).unwrap();
+}
+
+/// The firmware version's last part: the repo's commit count (as for the Android app's
+/// versionCode), so the board reports e.g. 0.3.0.120. Build after committing for it to match.
+fn build_number() {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let count = git(&["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".into());
+    println!("cargo:rustc-env=CFG_BUILD={count}");
+    // Again after a commit (the branch's ref file changes, or packed-refs after a gc).
+    if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+        println!("cargo:rerun-if-changed={dir}/packed-refs");
+        if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            println!("cargo:rerun-if-changed={dir}/{head}");
+        }
+    }
 }

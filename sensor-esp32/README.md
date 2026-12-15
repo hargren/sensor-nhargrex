@@ -60,8 +60,13 @@ One-time tools: `rustup` (winget `Rustlang.Rustup`), `cargo install espup espfla
 . $env:USERPROFILE\export-esp.ps1
 cd C:\src\sensor-nhargrex\sensor-esp32
 cargo build            # first build ~30 min (downloads ESP-IDF to ~/.espressif); then ~1 min
-cargo run              # flashes over USB (use the port marked UART) and shows the log
 ```
+
+Flash over USB (the port marked UART) with `ota/usb-flash.sh COM11` from Git Bash, then
+`espflash monitor --port COM11` for the log. It writes the two-slot flash layout and the bootloader
+that over-the-air updates need. After that, update boards through their hub: see
+[ota/README.md](ota/README.md). (`cargo run` still flashes and shows the log, but with espflash's
+default single-slot layout, which turns over-the-air updates off until `usb-flash.sh` is run.)
 
 Build output goes to `C:\t\esp32` (set in `.cargo/config.toml`), not `target\`: ESP-IDF breaks on
 long Windows paths. The log shows the board's Wi-Fi MAC, its IP and every reading; it is named

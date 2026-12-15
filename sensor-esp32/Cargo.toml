@@ -1,6 +1,6 @@
 [package]
 name = "sensor-esp32"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Nicholas Hargreaves"]
 edition = "2021"
 resolver = "2"
@@ -29,6 +29,7 @@ esp-idf-svc = { version = "0.54", features = ["critical-section", "embassy-time-
 # Remove `generic-queue-8` if you plan to use `embassy-time` WITH `embassy-executor`
 embassy-time = { version = "0.5", features = ["generic-queue-8"] }
 bme280 = "0.5"      # BME280 driver (embedded-hal 1.0)
+sha2 = { version = "0.10", default-features = false }  # checks over-the-air update images
 
 [build-dependencies]
 embuild = "0.33.7"

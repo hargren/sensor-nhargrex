@@ -5,9 +5,14 @@
 //!
 //! Topics (all retained, so a new subscriber gets the latest straight away):
 //!   home/<board>/status          "online", or "offline" (sent by the broker if the board vanishes)
-//!   home/<board>/info            {"mac":"..","ip":"..","firmware":"0.2.0","chip":"esp32s3","reset":"PowerOn"}
+//!   home/<board>/info            {"mac":"..","ip":"..","firmware":"0.3.0.120","chip":"esp32s3","reset":"PowerOn"}
 //!   home/<board>/climate/state   {"temp_c":19.42,"temp_f":66.96,"humidity":45.1,"pressure_hpa":1012.3,"rssi":-58,"uptime_s":1234,"ts":1797000000}
 //!   home/<board>/climate/status  "ok", or "error: <reason>" (e.g. the BME280 isn't found)
+//!
+//! Over-the-air update (ota/README.md): the hub publishes "<url> <sha256> <version>" (not retained)
+//! on home/<board>/cmd/ota; the board downloads the image into its other app slot, checks it,
+//! restarts into it, and reports progress on home/<board>/ota (not retained). A new image is on
+//! trial until it reaches the broker; if it can't within OTA_TRIAL, the board goes back to the old one.
 //!
 //! Wiring (BME280 breakout -> ESP32-S3 DevKitC-1): VCC -> 3V3, GND -> GND, SDA -> GPIO4, SCL -> GPIO5.
 //! Readings are logged over USB even without Wi-Fi, so the sensor can be checked on its own. The
@@ -16,7 +21,7 @@
 use std::ffi::CString;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
@@ -29,10 +34,14 @@ use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset::{restart, ResetReason};
 use esp_idf_svc::hal::units::FromValueType;
+use esp_idf_svc::http::client::{Configuration as HttpConfig, EspHttpConnection};
+use esp_idf_svc::http::Method;
 use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, LwtConfiguration, MqttClientConfiguration, QoS};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+use esp_idf_svc::ota::{EspOta, SlotState};
 use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::sys::{esp, esp_netif_set_hostname, esp_wifi_sta_get_ap_info, wifi_ap_record_t};
+use sha2::{Digest, Sha256};
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
 /// Settings from cfg.toml, compiled in by build.rs (defaults are there too).
@@ -66,7 +75,11 @@ const fn parse_u64(s: &str) -> u64 {
 // WIFI_NETWORKS: the (ssid, psk) pairs from cfg.toml, written by build.rs.
 include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
-const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
+/// a.b.c from Cargo.toml, then the repo's commit count (build.rs).
+const FIRMWARE: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("CFG_BUILD"));
+/// A new image that hasn't reached the broker by now is given up: the board restarts, and the
+/// bootloader goes back to the previous image.
+const OTA_TRIAL: Duration = Duration::from_secs(5 * 60);
 /// Restart the board if Wi-Fi stays down this long (a fresh start usually fixes a stuck radio).
 const WIFI_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Failed sensor reads in a row before the climate status says "error" (a single miss is not news).
@@ -98,6 +111,13 @@ fn main() -> Result<()> {
     let nvs = EspDefaultNvsPartition::take()?;
     let store = EspNvs::new(nvs.clone(), NVS_NAMESPACE, true)?;
     let (broker_host, broker_port) = broker_host_port(CONFIG.mqtt_url)?;
+    let mut ota = EspOta::new()?;
+    let running = ota.get_running_slot()?;
+    let mut on_trial = running.state == SlotState::Unverified;
+    log::info!("Running from {} ({:?})", running.label, running.state);
+    if on_trial {
+        log::warn!("This firmware is new: on trial until it reaches the broker");
+    }
 
     // --- Sensor: looked for on the first read, and again on every read until it's found
     let i2c = I2cDriver::new(p.i2c0, p.pins.gpio4, p.pins.gpio5, &I2cConfig::new().baudrate(100.kHz().into()))?;
@@ -132,6 +152,9 @@ fn main() -> Result<()> {
     let info_topic = format!("{base}/info");
     let state_topic = format!("{base}/climate/state");
     let sensor_status_topic = format!("{base}/climate/status");
+    let ota_cmd_topic = format!("{base}/cmd/ota");
+    let ota_topic = format!("{base}/ota");
+    let ota_request: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None)); // set by the client's callback
     let connected = Arc::new(AtomicBool::new(false));
     // Set on every (re)connection, by the client's callback: say "online" again then. The broker may
     // have published the board's "offline" will meanwhile (e.g. its old session, after the hub
@@ -176,7 +199,7 @@ fn main() -> Result<()> {
             match find_broker(broker_host, broker_port, &store) {
                 Some(ip) if mqtt.is_none() || broker_ip != Some(ip) => {
                     mqtt = None; // the old client (if any) goes first
-                    match new_mqtt(ip, broker_port, &connected, &announce, &status_topic) {
+                    match new_mqtt(ip, broker_port, &connected, &announce, &status_topic, &ota_cmd_topic, &ota_request) {
                         Ok(client) => {
                             mqtt = Some(client);
                             broker_ip = Some(ip);
@@ -207,6 +230,54 @@ fn main() -> Result<()> {
             let ok = publish(&mut mqtt, &status_topic, b"online") && publish(&mut mqtt, &info_topic, info.as_bytes());
             announce_again = !ok;
             published_status = None;
+            if let Some(client) = mqtt.as_mut() {
+                if let Err(e) = client.subscribe(&ota_cmd_topic, QoS::AtLeastOnce) {
+                    log::warn!("MQTT subscribe to {ota_cmd_topic}: {e:?}");
+                }
+            }
+            // Reached the broker: a new image has proved itself.
+            if ok && on_trial {
+                match ota.mark_running_slot_valid() {
+                    Ok(()) => {
+                        log::info!("Firmware {FIRMWARE} confirmed: keeping it");
+                        notify(&mut mqtt, &ota_topic, &format!("running {FIRMWARE}"));
+                        on_trial = false;
+                    }
+                    Err(e) => log::warn!("Couldn't confirm the new firmware: {e}"),
+                }
+            }
+        }
+        if on_trial && started.elapsed() > OTA_TRIAL {
+            log::error!("New firmware hasn't reached the broker in {} s: going back", OTA_TRIAL.as_secs());
+            restart(); // the bootloader rolls back an image left on trial
+        }
+
+        // An update from the hub.
+        let request = ota_request.lock().map(|mut r| r.take()).unwrap_or(None);
+        if let Some(request) = request {
+            match OtaRequest::parse(&request) {
+                Err(e) => log::warn!("Update request ignored: {e}"),
+                Ok(req) if req.version == FIRMWARE => {
+                    log::info!("Update request for {FIRMWARE}, which is running: ignored");
+                    notify(&mut mqtt, &ota_topic, &format!("already running {FIRMWARE}"));
+                }
+                Ok(req) => {
+                    log::info!("Updating {FIRMWARE} -> {} from {}", req.version, req.url);
+                    notify(&mut mqtt, &ota_topic, &format!("downloading {}", req.version));
+                    match update(&mut ota, &req) {
+                        Ok(bytes) => {
+                            log::info!("Update written ({bytes} bytes, checksum OK): restarting");
+                            notify(&mut mqtt, &ota_topic, &format!("installed {} ({bytes} bytes): restarting", req.version));
+                            FreeRtos::delay_ms(1000); // let the message go out
+                            restart();
+                        }
+                        Err(e) => {
+                            log::error!("Update failed: {e}");
+                            notify(&mut mqtt, &ota_topic, &format!("failed: {e}"));
+                        }
+                    }
+                }
+            }
         }
 
         match climate.read() {
@@ -241,9 +312,9 @@ fn main() -> Result<()> {
             }
         }
 
-        // Wait for the next reading, but not past a (re)connection: announce at once.
+        // Wait for the next reading, but not past a (re)connection (announce at once) or an update.
         for _ in 0..CONFIG.interval_s {
-            if announce.load(Ordering::SeqCst) {
+            if announce.load(Ordering::SeqCst) || ota_request.lock().map(|r| r.is_some()).unwrap_or(false) {
                 break;
             }
             FreeRtos::delay_ms(1000);
@@ -359,12 +430,16 @@ fn new_mqtt(
     connected: &Arc<AtomicBool>,
     announce: &Arc<AtomicBool>,
     status_topic: &str,
+    ota_cmd_topic: &str,
+    ota_request: &Arc<Mutex<Option<String>>>,
 ) -> Result<EspMqttClient<'static>> {
     let url = format!("mqtt://{ip}:{port}");
     log::info!("MQTT broker {url}");
     connected.store(false, Ordering::SeqCst);
     let flag = connected.clone();
     let announce = announce.clone();
+    let ota_cmd_topic = ota_cmd_topic.to_string();
+    let ota_request = ota_request.clone();
     Ok(EspMqttClient::new_cb(
         &url,
         &MqttClientConfiguration {
@@ -387,9 +462,87 @@ fn new_mqtt(
                 flag.store(false, Ordering::SeqCst);
             }
             EventPayload::Error(e) => log::warn!("MQTT error: {e:?}"),
+            EventPayload::Received { topic: Some(topic), data, .. } if topic == ota_cmd_topic => {
+                let text = String::from_utf8_lossy(data).trim().to_string();
+                log::info!("Update request: {text}");
+                if let Ok(mut r) = ota_request.lock() {
+                    *r = Some(text);
+                }
+            }
             _ => {}
         },
     )?)
+}
+
+/// Publishes a message that isn't kept (update progress): best effort.
+fn notify(mqtt: &mut Option<EspMqttClient<'static>>, topic: &str, text: &str) {
+    if let Some(client) = mqtt.as_mut() {
+        if let Err(e) = client.publish(topic, QoS::AtMostOnce, false, text.as_bytes()) {
+            log::warn!("MQTT publish to {topic}: {e:?}");
+        }
+    }
+}
+
+/// An update request from the hub: "<url> <sha256 hex> <version>".
+struct OtaRequest {
+    url: String,
+    sha256: String,
+    version: String,
+}
+
+impl OtaRequest {
+    fn parse(text: &str) -> Result<Self> {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        let [url, sha256, version] = parts[..] else { bail!("expected '<url> <sha256> <version>'") };
+        if !url.starts_with("http://") {
+            bail!("the image's address must start with http://");
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("the checksum must be 64 hex digits");
+        }
+        Ok(Self { url: url.into(), sha256: sha256.to_ascii_lowercase(), version: version.into() })
+    }
+}
+
+/// Downloads the image into the other app slot, checks its SHA-256 and makes it the one to start
+/// next time (on trial). Returns its size. Nothing changes unless the whole image checks out.
+fn update(ota: &mut EspOta, req: &OtaRequest) -> Result<usize> {
+    let mut conn = EspHttpConnection::new(&HttpConfig {
+        timeout: Some(Duration::from_secs(30)),
+        buffer_size: Some(4096),
+        ..Default::default()
+    })?;
+    conn.initiate_request(Method::Get, &req.url, &[])?;
+    conn.initiate_response()?;
+    if conn.status() != 200 {
+        bail!("download: HTTP {}", conn.status());
+    }
+    let mut slot = ota.initiate_update()?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 4096];
+    let mut total = 0;
+    let result = (|| -> Result<()> {
+        loop {
+            let n = conn.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            hash.update(&buf[..n]);
+            slot.write(&buf[..n])?;
+            total += n;
+        }
+    })();
+    if let Err(e) = result {
+        let _ = slot.abort();
+        return Err(e.context(format!("download stopped after {total} bytes")));
+    }
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != req.sha256 {
+        let _ = slot.abort();
+        bail!("checksum mismatch ({total} bytes): the image is damaged or not the one meant");
+    }
+    slot.complete()?; // checks the image and makes it the boot slot
+    Ok(total)
 }
 
 /// Publishes a retained message; false if there's no client or it failed.

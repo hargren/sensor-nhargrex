@@ -13,3 +13,9 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 
 # The name the board shows under in UniFi (DHCP client list)
 CONFIG_LWIP_LOCAL_HOSTNAME="sensor-basement"
+
+# Over-the-air updates (see ota/README.md): 16 MB flash, and a new image on trial until it has
+# reached the broker; if it can't, the bootloader goes back. The two-slot layout (partitions.csv)
+# is written to the board by espflash (ota/usb-flash.sh), so it isn't set here.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

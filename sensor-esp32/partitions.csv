@@ -1,0 +1,9 @@
+# Flash layout (16 MB) with two app slots for over-the-air updates: the board runs from one slot
+# and an update is written to the other. nvs stays where ESP-IDF's default table has it, so the
+# saved broker address and Wi-Fi calibration survive the change.
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+otadata,  data, ota,     0xf000,   0x2000
+phy_init, data, phy,     0x11000,  0x1000
+ota_0,    app,  ota_0,   0x20000,  0x400000
+ota_1,    app,  ota_1,   0x420000, 0x400000
