@@ -768,10 +768,13 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
             }
             if (hub != null && hub.boards.isNotEmpty()) {
                 Section("Boards") {
+                    // Like the services: a dot for online (green) or not (red), then the firmware version.
                     for ((name, b) in hub.boards.toSortedMap()) {
-                        val state = if (b.online == true) "online" else if (b.online == false) "offline" else "—"
-                        val firmware = b.info["firmware"]?.takeIf { it.isNotBlank() }
-                        LabelValue(name, if (firmware != null) "$state · v$firmware" else state)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(if (b.online == true) OK else BAD))
+                            Spacer(Modifier.width(8.dp))
+                            LabelValue(name, b.info["firmware"]?.takeIf { it.isNotBlank() } ?: "—")
+                        }
                     }
                 }
             }
