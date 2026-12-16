@@ -19,6 +19,10 @@ services = ["mosquitto", "sensor-nhargrex", "sensor-bridge"]
 # does it otherwise (the Pi 4).
 reboot = false
 
+# Shut the hub down when the app asks ("Shut down the hub"). It stays off until its power is
+# unplugged and plugged back in.
+shutdown = true
+
 # Share these sensors with these Google accounts (who also get the alerts), under this name, if
 # they've never been shared: once set up, the owner's app (Sharing) is in charge. Default: none.
 # share_with = ["someone@gmail.com"]

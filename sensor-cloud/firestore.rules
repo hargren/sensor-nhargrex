@@ -40,7 +40,8 @@ service cloud.firestore {
       allow create, update: if (isOwner(userId) || isViewer(userId)) && validAlert(request.resource.data);
       allow delete: if isOwner(userId) || isViewer(userId);
     }
-    // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 2 record, 3 reboot).
+    // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 2 record, 3 reboot,
+    // 4 shut down).
     // A viewer may only ask for the status.
     match /sensorsRefreshRequest/{userId} {
       allow read, create, update, delete: if isOwner(userId);

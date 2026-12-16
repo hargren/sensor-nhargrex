@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material3.AlertDialog
@@ -150,7 +151,7 @@ fun SensorAppScreen(vm: SensorViewModel, onSignIn: () -> Unit, onPlayClip: (Stri
                 site == null -> Message("These sensors are no longer shared with you.")
                 screen is Screen.Location -> LocationScreen(site, screen.id, vm, onOpen = vm::open, onPlayClip)
                 screen is Screen.Sensor -> SensorScreen(site, screen.id, vm, onPlayClip)
-                screen is Screen.Pi -> PiScreen(site, onRefresh = { vm.refresh(force = true) }, onReboot = { vm.reboot() })
+                screen is Screen.Pi -> PiScreen(site, onRefresh = { vm.refresh(force = true) }, onReboot = { vm.reboot() }, onShutdown = { vm.shutdown() })
             }
         }
     }
@@ -728,12 +729,13 @@ private fun infoLabel(key: String): String = when (key) {
     else -> defaultName(key)
 }
 
-// ----- The Pi: whether it answered, its services, health and boards; reboot
+// ----- The Pi: whether it answered, its services, health and boards; reboot and shut down
 
 @Composable
-private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
+private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit, onShutdown: () -> Unit) {
     val hub = site.hub
     var confirm by remember { mutableStateOf(false) }
+    var confirmShutdown by remember { mutableStateOf(false) }
 
     PullToRefreshBox(isRefreshing = site.piStatus == PiStatus.Checking, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
         Column(
@@ -778,14 +780,24 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
                     }
                 }
             }
-            if (site.mine) { // only the owner can reboot their Pi
-                OutlinedButton(
-                    onClick = { confirm = true },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Icon(Icons.Filled.RestartAlt, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Reboot the hub")
+            if (site.mine) { // only the owner can reboot their Pi or shut it down
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { confirm = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Icon(Icons.Filled.RestartAlt, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Reboot")
+                    }
+                    OutlinedButton(
+                        onClick = { confirmShutdown = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Icon(Icons.Filled.PowerSettingsNew, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Shut down")
+                    }
                 }
             }
             Text("Pull down to check the hub again.", style = MaterialTheme.typography.bodySmall)
@@ -799,6 +811,20 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit) {
             text = { Text("The sensors stop reporting for a minute or two while it restarts.") },
             confirmButton = { TextButton(onClick = { confirm = false; onReboot() }) { Text("Reboot") } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+    if (confirmShutdown) {
+        AlertDialog(
+            onDismissRequest = { confirmShutdown = false },
+            title = { Text("Shut down the hub?") },
+            text = {
+                Text(
+                    "It shuts down safely and stays off: the sensors stop reporting and no alerts are sent. " +
+                        "To start it again, unplug its power, wait a few seconds and plug it back in."
+                )
+            },
+            confirmButton = { TextButton(onClick = { confirmShutdown = false; onShutdown() }) { Text("Shut down") } },
+            dismissButton = { TextButton(onClick = { confirmShutdown = false }) { Text("Cancel") } },
         )
     }
 }

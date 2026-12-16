@@ -35,6 +35,9 @@ REFRESH_CMDS = (0, 1)
 # 3 = reboot the hub: the door service's job where there is one (the Pi 4), else the bridge's if its
 # config says reboot = true (az-hub).
 REBOOT_CMD = 3
+# 4 = shut the hub down (the app's "Shut down the hub"): always the bridge's, unless its config says
+# shutdown = false. It stays off until its power is cycled.
+SHUTDOWN_CMD = 4
 # Readings that are events rather than measurements: the device document is written whenever one
 # changes (a door opening, the camera starting to record), not just on status changes and refreshes.
 WRITE_ON_CHANGE = {"open", "recording"}
@@ -203,8 +206,8 @@ class Bridge:
         # device id -> start of a completed hour -> {measurement: [min, max]}, for the last 24 hours
         self.ranges: dict[str, dict[datetime, dict[str, list]]] = {}
         self.answered: int | float | None = None  # r_ts of the last refresh request answered
-        # r_ts of the last reboot request acted on: kept in the state file, so a request is never
-        # acted on twice (no reboot loop, whatever the phone's clock says)
+        # r_ts of the last reboot or shutdown request acted on: kept in the state file, so a request
+        # is never acted on twice (no reboot loop, whatever the phone's clock says)
         self.rebooted: int | float | None = None
         # The alert thresholds: the config's [alerts] for every device, and devices' own from the app
         self.alert_defaults = _thresholds(alerts or {}) or dict(ALERT_DEFAULTS)
@@ -324,13 +327,21 @@ class Bridge:
     def wants_reboot(self, r_ts, r_cmd, now: datetime) -> bool:
         """Whether a sensorsRefreshRequest document is a new reboot request to act on (the caller checks
         that this hub reboots itself). Only the owner can send one (Firestore rules)."""
-        if r_cmd != REBOOT_CMD or isinstance(r_ts, bool) or not isinstance(r_ts, (int, float)):
+        return self._wants_power(r_ts, r_cmd, REBOOT_CMD, now)
+
+    def wants_shutdown(self, r_ts, r_cmd, now: datetime) -> bool:
+        """Whether a sensorsRefreshRequest document is a new shutdown request to act on (the caller
+        checks that this hub shuts itself down). Only the owner can send one (Firestore rules)."""
+        return self._wants_power(r_ts, r_cmd, SHUTDOWN_CMD, now)
+
+    def _wants_power(self, r_ts, r_cmd, cmd: int, now: datetime) -> bool:
+        if r_cmd != cmd or isinstance(r_ts, bool) or not isinstance(r_ts, (int, float)):
             return False
         age = now.timestamp() - r_ts
         return -60 <= age <= REFRESH_MAX_AGE_S and r_ts != self.rebooted
 
     def on_reboot(self, r_ts) -> None:
-        """Notes a reboot request as acted on; save the state before rebooting."""
+        """Notes a reboot or shutdown request as acted on; save the state before acting on it."""
         self.rebooted = r_ts
 
     def on_refresh(self, r_ts, now: datetime, system: Callable[[], dict]) -> list[Write]:

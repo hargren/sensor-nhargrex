@@ -494,6 +494,17 @@ class Reboot(BridgeTest):
         self.assertFalse(self.b.wants_reboot(None, 3, now))
         self.assertFalse(self.b.wants_reboot(True, 3, now))
 
+    def test_shutdown(self):
+        now = T0
+        r_ts = int(now.timestamp())
+        self.assertTrue(self.b.wants_shutdown(r_ts, 4, now))
+        self.assertFalse(self.b.wants_shutdown(r_ts, 3, now))  # a reboot
+        self.assertFalse(self.b.wants_reboot(r_ts, 4, now))
+        self.assertFalse(self.b.wants_refresh(r_ts, 4, now))
+        self.b.on_reboot(r_ts)
+        self.assertFalse(self.b.wants_shutdown(r_ts, 4, now))  # acted on already
+        self.assertFalse(self.b.wants_shutdown(r_ts - 20, 4, now))  # too old
+
     def test_no_reboot_loop_after_restart(self):
         # The phone's clock may be ahead, so after the reboot the request can still look new: the
         # state file remembers it was acted on.

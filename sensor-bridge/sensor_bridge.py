@@ -227,15 +227,16 @@ class Notifier:
         ))
 
 
-def reboot_hub() -> None:
-    """Reboots this computer (the app's "Reboot the hub", on a hub with no door service). The service
-    runs as the hub's user, which may run reboot through sudo without a password."""
+def reboot_hub(command: str = "reboot") -> None:
+    """Reboots this computer (the app's "Reboot the hub", on a hub with no door service), or with
+    "poweroff" shuts it down ("Shut down the hub"). The service runs as the hub's user, which may run
+    these through sudo without a password."""
     try:
-        out = subprocess.run(["sudo", "-n", "/usr/sbin/reboot"], capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["sudo", "-n", f"/usr/sbin/{command}"], capture_output=True, text=True, timeout=30)
         if out.returncode != 0:
-            log.error("reboot failed: %s", out.stderr.strip() or out.returncode)
+            log.error("%s failed: %s", command, out.stderr.strip() or out.returncode)
     except (OSError, subprocess.TimeoutExpired) as e:
-        log.error("reboot failed: %s", e)
+        log.error("%s failed: %s", command, e)
 
 
 def save_state(path: Path, bridge: Bridge) -> None:
@@ -275,6 +276,8 @@ def main() -> int:
     services = cfg.get("services", ["mosquitto", "sensor-nhargrex", "sensor-bridge"])
     # Reboot the hub when the app asks (r_cmd 3): only where no door service does it (az-hub).
     reboots = cfg.get("reboot", False) is True
+    # Shut the hub down when the app asks (r_cmd 4): on every hub, unless the config says not to.
+    shutdowns = cfg.get("shutdown", True) is not False
 
     now = utcnow()
     bridge = Bridge(uid, cfg.get("hub_id", "pi"), cfg.get("hub_name", "Hub"), now,
@@ -341,16 +344,18 @@ def main() -> int:
                     if bridge.wants_refresh(r_ts, r_cmd, now):
                         log.info("answering refresh request %s", r_ts)
                         writes += bridge.on_refresh(r_ts, now, lambda: system_info(services))
-                    elif reboots and bridge.wants_reboot(r_ts, r_cmd, now):
+                    elif ((reboot := reboots and bridge.wants_reboot(r_ts, r_cmd, now))
+                          or (shutdowns and bridge.wants_shutdown(r_ts, r_cmd, now))):
+                        command, doing = ("reboot", "rebooting") if reboot else ("poweroff", "shutting down")
                         bridge.on_reboot(r_ts)
                         if args.dry_run:
-                            log.info("dry run: would reboot the hub (request %s)", r_ts)
+                            log.info("dry run: would %s the hub (request %s)", command, r_ts)
                             continue
-                        log.info("rebooting the hub (request %s)", r_ts)
+                        log.info("%s the hub (request %s)", doing, r_ts)
                         save_state(args.state, bridge)  # first, so this request is never acted on again
                         store.commit(writes)
                         writes = []
-                        reboot_hub()  # systemd then stops the bridge (which saves and says "stopping")
+                        reboot_hub(command)  # systemd then stops the bridge (which saves and says "stopping")
                 elif ev[0] == "alert_settings":
                     log.info("alert settings from the app: %s", ev[1])
                     writes += bridge.set_alert_settings(ev[1], now)

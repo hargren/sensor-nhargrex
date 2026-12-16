@@ -204,6 +204,21 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         }
     }
 
+    /** Shuts the user's own Pi down: it stays off until its power is cycled. */
+    fun shutdown() {
+        val uid = uid ?: return
+        viewModelScope.launch {
+            message(
+                try {
+                    repo.requestShutdown(uid)
+                    "Shutdown requested: unplug the hub and plug it back in to start it again"
+                } catch (e: Exception) {
+                    "Couldn't send the shutdown request"
+                }
+            )
+        }
+    }
+
     // ----- Alerts: a sensor's own thresholds (the owner's or a viewer's), else the Pi's defaults
 
     /** Saves a sensor's alert thresholds; the Pi picks them up within seconds. */

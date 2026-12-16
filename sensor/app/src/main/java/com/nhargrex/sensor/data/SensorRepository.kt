@@ -76,6 +76,11 @@ class SensorRepository {
         request(uid, 3)
     }
 
+    /** Asks the bridge to shut the hub down (r_cmd 4); it stays off until its power is cycled. */
+    suspend fun requestShutdown(uid: String) {
+        request(uid, 4)
+    }
+
     private suspend fun request(uid: String, cmd: Int): Long {
         val rTs = System.currentTimeMillis() / 1000
         db.collection("sensorsRefreshRequest").document(uid)

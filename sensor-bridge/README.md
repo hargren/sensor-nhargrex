@@ -59,6 +59,11 @@ set `reboot = true` in the config and the bridge reboots it (`sudo -n /usr/sbin/
 hub's user needs passwordless sudo). It notes the request in its state file before rebooting, so a
 request is acted on once only, even if the phone's clock is ahead.
 
+**Shut down.** The app's "Shut down the hub" writes `r_cmd: 4` (only the owner may), and the bridge
+powers the hub off (`sudo -n /usr/sbin/poweroff`) on every hub unless its config says
+`shutdown = false`; it's noted in the state file the same way. A Pi has no power button: it stays off
+until its power is unplugged and plugged back in, then boots as usual.
+
 **Alerts.** A sensor's `temp_f` is checked against its thresholds at every live reading: the
 config's `[alerts]` (`low_f = 32`, `high_f = 110` unless set), or the device's own from the app
 (`alerts/<device id>`, picked up within seconds and checked against the latest reading at once, so
