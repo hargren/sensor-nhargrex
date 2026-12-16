@@ -71,7 +71,7 @@ class SensorRepository {
      *  copies to the camera's last_clip.request once the clip is uploaded. */
     suspend fun requestRecording(uid: String): Long = request(uid, 2)
 
-    /** Asks the door service to reboot the Pi (r_cmd 3). */
+    /** Asks the hub to reboot (r_cmd 3): the door service on the Pi 4, the bridge elsewhere. */
     suspend fun requestReboot(uid: String) {
         request(uid, 3)
     }
@@ -123,8 +123,18 @@ class SensorRepository {
     }
 
     suspend fun unshare(uid: String, email: String) {
-        access(uid).update(mapOf("viewers" to FieldValue.arrayRemove(email), "notify" to FieldValue.arrayRemove(email)))
-            .await()
+        access(uid).update(
+            mapOf(
+                "viewers" to FieldValue.arrayRemove(email),
+                "notify" to FieldValue.arrayRemove(email),
+                "admins" to FieldValue.arrayRemove(email),
+            )
+        ).await()
+    }
+
+    /** Lets a viewer reboot and shut down the owner's hub too, or stops them. */
+    suspend fun setAdmin(uid: String, email: String, on: Boolean) {
+        access(uid).update("admins", if (on) FieldValue.arrayUnion(email) else FieldValue.arrayRemove(email)).await()
     }
 
     suspend fun renameShared(uid: String, name: String) {

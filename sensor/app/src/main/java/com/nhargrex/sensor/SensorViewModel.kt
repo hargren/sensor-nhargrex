@@ -41,7 +41,8 @@ sealed interface Screen {
 enum class PiStatus { Unknown, Checking, Online, NotResponding, NoConnection }
 
 /** One set of sensors and its Pi: the user's own ([mine]), or someone else's shared with them.
- *  [notify]: for a shared site, whether its alerts come to this phone. */
+ *  [notify]: for a shared site, whether its alerts come to this phone. [admin]: for a shared site,
+ *  whether the owner lets this user reboot and shut down its hub. */
 data class Site(
     val owner: String,
     val mine: Boolean,
@@ -50,7 +51,11 @@ data class Site(
     val hub: Hub? = null,
     val piStatus: PiStatus = PiStatus.Unknown,
     val notify: Boolean = false,
+    val admin: Boolean = false,
 ) {
+    /** Whether this user may reboot and shut down the site's hub. */
+    val controlsHub: Boolean get() = mine || admin
+
     /** Locations from the Pi's config plus any a sensor reports from, by name. */
     val places: List<Place>
         get() {
@@ -145,7 +150,7 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
             val mine = s.sites.filter { it.mine }
             val sharedSites = others.map { sh ->
                 val site = s.site(sh.owner) ?: Site(sh.owner, mine = false, name = "")
-                site.copy(name = sh.name.ifBlank { "Shared sensors" }, notify = email in sh.notify)
+                site.copy(name = sh.name.ifBlank { "Shared sensors" }, notify = email in sh.notify, admin = email in sh.admins)
             }.sortedBy { it.name }
             s.copy(sites = mine + sharedSites)
         }
@@ -189,13 +194,13 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         updateSite(owner) { it.copy(piStatus = status) }
     }
 
-    /** Reboots the user's own Pi (people a site is shared with can't). */
-    fun reboot() {
-        val uid = uid ?: return
+    /** Reboots a site's hub: the user's own, or one whose owner made them an admin. */
+    fun reboot(owner: String) {
+        if (uid == null) return
         viewModelScope.launch {
             message(
                 try {
-                    repo.requestReboot(uid)
+                    repo.requestReboot(owner)
                     "Reboot requested: the hub is back in a minute or two"
                 } catch (e: Exception) {
                     "Couldn't send the reboot request"
@@ -204,13 +209,13 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
         }
     }
 
-    /** Shuts the user's own Pi down: it stays off until its power is cycled. */
-    fun shutdown() {
-        val uid = uid ?: return
+    /** Shuts a site's hub down (as [reboot]): it stays off until its power is cycled. */
+    fun shutdown(owner: String) {
+        if (uid == null) return
         viewModelScope.launch {
             message(
                 try {
-                    repo.requestShutdown(uid)
+                    repo.requestShutdown(owner)
                     "Shutdown requested: unplug the hub and plug it back in to start it again"
                 } catch (e: Exception) {
                     "Couldn't send the shutdown request"
@@ -283,6 +288,18 @@ class SensorViewModel(private val repo: SensorRepository = SensorRepository()) :
                     "Couldn't stop sharing: ${e.message}"
                 }
             )
+        }
+    }
+
+    /** Lets someone the user's sensors are shared with reboot and shut down the user's hub, or stops them. */
+    fun setAdmin(email: String, on: Boolean) {
+        val me = uid ?: return
+        viewModelScope.launch {
+            try {
+                repo.setAdmin(me, email, on)
+            } catch (e: Exception) {
+                message("Couldn't change that: ${e.message}")
+            }
         }
     }
 

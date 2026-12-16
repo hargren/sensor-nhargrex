@@ -86,6 +86,7 @@ camera's clips. The bridge looks up each `notify` email's uid with Firebase Auth
 own service account needs the Firebase Authentication Viewer role) and sends to its `fcmTokens`.
 `share_with` in the config shares the sensors when the bridge starts, but only if they've never been
 shared: after that the app is in charge, so someone the owner removed isn't added back.
+`share_admins` (some of those emails) also lets them reboot and shut down the hub from the app.
 
 **Restarts.** The hours in progress (and the recent readings for trends and ranges, and the alert
 states) are saved in `~/.local/state/sensor-bridge/state.json` every

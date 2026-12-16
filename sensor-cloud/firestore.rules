@@ -2,7 +2,8 @@ rules_version = '2';
 
 // Each signed-in user can read and write the documents named after their own uid. An owner can
 // also share their sensors with other people by their Google email (sensorsAccess): those viewers
-// can read the sensors, ask the Pi for its status and change alert thresholds, nothing else.
+// can read the sensors, ask the Pi for its status and change alert thresholds, nothing else;
+// viewers the owner made admins can also reboot and shut down the hub.
 // The Raspberry Pi services use the Admin SDK, which these rules don't apply to.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -19,6 +20,11 @@ service cloud.firestore {
     // Someone the owner has shared their sensors with. (No sharing document: an error, so denied.)
     function isViewer(userId) {
       return hasEmail() && myEmail() in get(/databases/$(database)/documents/sensorsAccess/$(userId)).data.viewers;
+    }
+    // A viewer the owner also lets reboot and shut down their hub.
+    function isAdmin(userId) {
+      let access = get(/databases/$(database)/documents/sensorsAccess/$(userId)).data;
+      return hasEmail() && myEmail() in access.viewers && myEmail() in access.get('admins', []);
     }
 
     // The phone's FCM token, read by the Pi to send notifications.
@@ -42,12 +48,15 @@ service cloud.firestore {
     }
     // Requests from the app to the Pi (r_cmd 0 refresh and notify, 1 status, 2 record, 3 reboot,
     // 4 shut down).
-    // A viewer may only ask for the status.
+    // A viewer may only ask for the status; an admin may also reboot and shut down the hub.
     match /sensorsRefreshRequest/{userId} {
       allow read, create, update, delete: if isOwner(userId);
       allow create, update: if isViewer(userId)
         && request.resource.data.keys().hasOnly(['r_ts', 'r_cmd'])
         && request.resource.data.r_cmd == 1 && request.resource.data.r_ts is int;
+      allow create, update: if isAdmin(userId)
+        && request.resource.data.keys().hasOnly(['r_ts', 'r_cmd'])
+        && request.resource.data.r_cmd in [1, 3, 4] && request.resource.data.r_ts is int;
     }
     // Who an owner's sensors are shared with: {name, viewers: [emails], notify: [emails]}.
     // Only the owner changes it, except that a viewer can switch the site's alerts (their own
@@ -64,7 +73,8 @@ service cloud.firestore {
     }
 
     function validAccess(d) {
-      return d.keys().hasOnly(['name', 'viewers', 'notify'])
+      return d.keys().hasOnly(['name', 'viewers', 'notify', 'admins'])
+        && d.get('admins', []) is list && d.get('admins', []).size() <= 20
         && d.viewers is list && d.viewers.size() <= 20
         && d.get('notify', []) is list && d.get('notify', []).size() <= 20
         && d.get('name', '') is string && d.get('name', '').size() <= 60;

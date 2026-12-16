@@ -151,7 +151,7 @@ fun SensorAppScreen(vm: SensorViewModel, onSignIn: () -> Unit, onPlayClip: (Stri
                 site == null -> Message("These sensors are no longer shared with you.")
                 screen is Screen.Location -> LocationScreen(site, screen.id, vm, onOpen = vm::open, onPlayClip)
                 screen is Screen.Sensor -> SensorScreen(site, screen.id, vm, onPlayClip)
-                screen is Screen.Pi -> PiScreen(site, onRefresh = { vm.refresh(force = true) }, onReboot = { vm.reboot() }, onShutdown = { vm.shutdown() })
+                screen is Screen.Pi -> PiScreen(site, onRefresh = { vm.refresh(force = true) }, onReboot = { vm.reboot(site.owner) }, onShutdown = { vm.shutdown(site.owner) })
             }
         }
     }
@@ -780,7 +780,7 @@ private fun PiScreen(site: Site, onRefresh: () -> Unit, onReboot: () -> Unit, on
                     }
                 }
             }
-            if (site.mine) { // only the owner can reboot their Pi or shut it down
+            if (site.controlsHub) { // the owner, or someone they made an admin
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { confirm = true },
@@ -847,7 +847,11 @@ private fun SharingScreen(ui: UiState, vm: SensorViewModel) {
             if (viewers.isEmpty()) Text("No one yet.", style = MaterialTheme.typography.bodyMedium)
             for (v in viewers) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(v, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text(v, style = MaterialTheme.typography.bodyLarge)
+                        Text("Admin: can reboot and shut down the hub", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = v in sharing?.admins.orEmpty(), onCheckedChange = { vm.setAdmin(v, it) })
                     IconButton(onClick = { removing = v }) {
                         Icon(Icons.Filled.Close, contentDescription = "Stop sharing with $v")
                     }
@@ -864,8 +868,8 @@ private fun SharingScreen(ui: UiState, vm: SensorViewModel) {
             Button(onClick = { vm.share(email); email = "" }, enabled = email.isNotBlank()) { Text("Share") }
             Text(
                 "They sign in to this app with that Google account and see your sensors, their history " +
-                    "and alerts, and can change alert levels. They can't see camera clips, record, " +
-                    "reboot your hub or share it with anyone else.",
+                    "and alerts, and can change alert levels. They can't see camera clips, record " +
+                    "or share it with anyone else, and only admins can reboot or shut down your hub.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

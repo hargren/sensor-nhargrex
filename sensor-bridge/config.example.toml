@@ -27,6 +27,7 @@ shutdown = true
 # they've never been shared: once set up, the owner's app (Sharing) is in charge. Default: none.
 # share_with = ["someone@gmail.com"]
 # share_name = "Arizona"  # default: hub_name
+# share_admins = ["someone@gmail.com"]  # of share_with, who may also reboot and shut down the hub
 
 # Temperature alerts (°F) for every sensor with a temperature, unless the app sets a sensor's own.
 [alerts]

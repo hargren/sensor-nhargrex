@@ -136,17 +136,19 @@ class Firestore:
 
         return self.db.collection("sensors").document(uid).collection("alerts").on_snapshot(on_snapshot)
 
-    def seed_sharing(self, uid: str, emails: list[str], name: str) -> None:
+    def seed_sharing(self, uid: str, emails: list[str], name: str, admins: list[str] = ()) -> None:
         """Shares the sensors with these emails (config share_with) if they've never been shared:
-        after that the owner's app is in charge, so a viewer the owner removed isn't added back."""
+        after that the owner's app is in charge, so a viewer the owner removed isn't added back.
+        [admins] (config share_admins), those of them who may also reboot and shut down the hub."""
         from google.api_core.exceptions import AlreadyExists
 
         emails = sorted({e.strip().lower() for e in emails if e.strip()})
+        admins = sorted({e.strip().lower() for e in admins if e.strip()} & set(emails))
         if not emails or self.dry_run:
             return
         try:
             self.db.collection("sensorsAccess").document(uid).create(
-                {"name": name, "viewers": emails, "notify": emails})
+                {"name": name, "viewers": emails, "notify": emails, "admins": admins})
             log.info("shared these sensors with %d people from the config", len(emails))
         except AlreadyExists:
             log.info("sharing already set up; the app manages it")
@@ -285,7 +287,8 @@ def main() -> int:
     log.info("alerts below %g °F and above %g °F unless the app sets a sensor's own",
              bridge.alert_defaults["low_f"], bridge.alert_defaults["high_f"])
     store = Firestore(args.dry_run)
-    store.seed_sharing(uid, cfg.get("share_with", []), cfg.get("share_name") or cfg.get("hub_name", "Shared sensors"))
+    store.seed_sharing(uid, cfg.get("share_with", []), cfg.get("share_name") or cfg.get("hub_name", "Shared sensors"),
+                       cfg.get("share_admins", []))
     notifier = Notifier(store.db, uid, args.dry_run)
     events: queue.Queue = queue.Queue()
 

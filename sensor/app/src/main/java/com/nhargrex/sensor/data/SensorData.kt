@@ -69,7 +69,14 @@ data class Clip(val name: String, val time: Instant?)
 
 /** Who an owner's sensors are shared with: sensorsAccess/<owner uid>. [name] is what the people
  *  they're shared with see; [notify] are the viewers who get the site's alerts. Emails in lower case. */
-data class Sharing(val owner: String, val name: String, val viewers: List<String>, val notify: List<String>)
+/** [admins]: the viewers who may also reboot and shut down the owner's hub. */
+data class Sharing(
+    val owner: String,
+    val name: String,
+    val viewers: List<String>,
+    val notify: List<String>,
+    val admins: List<String> = emptyList(),
+)
 
 private fun Any?.asInstant(): Instant? = (this as? Timestamp)?.toDate()?.toInstant()
 
@@ -158,7 +165,7 @@ fun DocumentSnapshot.toHourSummary(): HourSummary? {
 fun DocumentSnapshot.toSharing(): Sharing? {
     if (!exists()) return null
     fun strings(field: String) = (get(field) as? List<*>)?.filterIsInstance<String>() ?: emptyList()
-    return Sharing(id, getString("name") ?: "", strings("viewers"), strings("notify"))
+    return Sharing(id, getString("name") ?: "", strings("viewers"), strings("notify"), strings("admins"))
 }
 
 /** "basement-sump" -> "Basement sump", as the bridge does when the config has no name. */
