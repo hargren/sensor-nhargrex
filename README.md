@@ -5,7 +5,7 @@ sensor-nhargrex Rust program
 
 ## Requires
 ```
-export GOOGLE_APPLICATION_CREDENTIALS="/opt/.security/sensors-nhargrex-firebase-adminsdk-uev2w-11471882b8.json"
+export GOOGLE_APPLICATION_CREDENTIALS="/opt/.security/<service-account-key>.json"
 export GOOGLE_PROJECT_ID=sensors-nhargrex
 export export FIREBASE_STORAGE_BUCKET="sensors-nhargrex.appspot.com"
 ```
