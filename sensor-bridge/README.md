@@ -106,6 +106,10 @@ while the bridge was stopped is written when it starts again.
 
 ## Install on the Pi
 
+A hub of its own (like az-hub: any Pi on Raspberry Pi OS Lite 64-bit, Zero 2 W to Pi 5): run
+`hub/install.sh`, see [hub/README.md](hub/README.md). Not on `raspberrypi` (the Pi 4), which also
+runs the door service; there, by hand:
+
 ```
 cd ~/sensor-nhargrex && git pull
 python3 -m venv ~/.venvs/sensor-bridge
