@@ -2,7 +2,7 @@
 
 `install.sh` sets up a Raspberry Pi (any model from the Zero 2 W to the Pi 5, on Raspberry Pi OS Lite
 64-bit) as a sensor hub like az-hub (a Pi Zero 2 W): the boards' Mosquitto broker, the bridge to Firestore, mDNS (so boards find `<hub>.local`), the firewall, key-only
-SSH, automatic security updates and logs kept across reboots. It isn't for `raspberrypi`, the Pi 4
+SSH, automatic security updates, logs kept across reboots, and a bridge that waits until the clock is set. It isn't for `raspberrypi`, the Pi 4
 that runs the door service: it would replace that Pi's firewall, so it refuses to run where the
 door service is installed.
 

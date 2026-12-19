@@ -1,7 +1,9 @@
 [Unit]
 Description=sensor-bridge: ESP32 sensor readings (MQTT) to Firestore
-After=network-online.target mosquitto.service
-Wants=network-online.target
+# time-sync.target: Google refuses the sign-in until the clock is right, and a Pi has no clock
+# battery. It means "the clock is set" only with systemd-time-wait-sync enabled (hub/install.sh does).
+After=network-online.target time-sync.target mosquitto.service
+Wants=network-online.target time-sync.target
 
 [Service]
 User=nhargre1

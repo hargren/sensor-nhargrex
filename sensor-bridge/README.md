@@ -116,6 +116,7 @@ python3 -m venv ~/.venvs/sensor-bridge
 ~/.venvs/sensor-bridge/bin/pip install -r sensor-bridge/requirements.txt
 mkdir -p ~/.config/sensor-bridge && cp sensor-bridge/config.example.toml ~/.config/sensor-bridge/config.toml
 sudo cp sensor-bridge/sensor-bridge.service /etc/systemd/system/
+sudo systemctl enable systemd-time-wait-sync   # so the bridge waits for the clock (no clock battery)
 sudo systemctl daemon-reload && sudo systemctl enable --now sensor-bridge
 journalctl -u sensor-bridge -f
 ```

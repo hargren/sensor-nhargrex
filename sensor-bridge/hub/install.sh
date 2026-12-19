@@ -234,6 +234,10 @@ svc() { run sudo systemctl "$@"; }
 for s in avahi-daemon mosquitto nftables unattended-upgrades; do
     systemctl is-enabled -q "$s" 2>/dev/null && say "  ok       $s enabled" || svc enable --now "$s"
 done
+# A Pi has no clock battery: until NTP sets the clock, Google refuses the bridge's sign-in (and it
+# stays stuck). This makes time-sync.target, which the bridge waits for, mean "the clock is set".
+systemctl is-enabled -q systemd-time-wait-sync 2>/dev/null && say "  ok       systemd-time-wait-sync enabled" \
+    || svc enable systemd-time-wait-sync
 if did journald; then
     svc restart systemd-journald; run sudo journalctl --flush
 fi
