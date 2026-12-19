@@ -56,3 +56,6 @@ videos/
 
 # ESP32 firmware: Wi-Fi and MQTT credentials (copy cfg.toml.example)
 sensor-esp32/cfg.toml
+
+# PDF printouts of the READMEs (the .md is the source)
+README.pdf
