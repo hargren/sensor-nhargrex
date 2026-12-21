@@ -1,0 +1,22 @@
+# The door service on the Pi 4. Its log (and the Python module's) goes to the journal:
+#   journalctl -u sensor-nhargrex
+# Install: sudo cp sensor-nhargrex.service /etc/systemd/system/ && sudo systemctl daemon-reload
+[Unit]
+Description=Check sensor state and notify user on change
+After=nss-lookup.target
+Before=network-online.target
+
+[Service]
+User=nhargre1
+Group=nhargre1
+Environment=PYTHONPATH=/home/nhargre1/.local/lib/python3.11/site-packages
+# Python's output isn't line-buffered when it isn't a terminal; this keeps its lines in order
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/sensor-nhargrex/vars
+ExecStartPre=timeout 90s bash -c 'until ip a s dev wlan0; do sleep 1; done'
+ExecStart=/home/nhargre1/sensor-nhargrex/sensor-client/src/sensor-nhargrex/target/release/sensor-nhargrex
+Type=simple
+
+[Install]
+WantedBy=multi-user.target
+WantedBy=network-online.target

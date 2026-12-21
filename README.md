@@ -11,9 +11,9 @@ export export FIREBASE_STORAGE_BUCKET="sensors-nhargrex.appspot.com"
 ```
 ## Build
 ```
-sudo rm -f /tmp/sensor-nhargrex.log && cargo build && cargo run
+cargo build && cargo run    # logs to the terminal
 
-tail -f /tmp/sensor-nhargrex.log
+journalctl -u sensor-nhargrex -f    # the service's log
 
 or:
 

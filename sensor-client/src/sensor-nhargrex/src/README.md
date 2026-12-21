@@ -12,18 +12,21 @@ export export FIREBASE_STORAGE_BUCKET="<projectId>.appspot.com"
 ```
 ## Build
 ```
-sudo rm -f /tmp/sensor-nhargrex.log && cargo build && cargo run
-
-tail -f /tmp/sensor-nhargrex.log
+cargo build && cargo run    # logs to the terminal
 ```
 ## Install
 ```
 sudo systemctl stop sensor-nhargrex && \
-sudo rm -f /tmp/sensor-nhargrex.log && \
 cargo build --release && \
+sudo cp sensor-nhargrex.service /etc/systemd/system/ && \
 sudo systemctl daemon-reload && \
 sudo systemctl start sensor-nhargrex && \
 sudo systemctl status sensor-nhargrex
+```
+The log (with the Python module's) is in the journal, kept across the morning reboots:
+```
+journalctl -u sensor-nhargrex -f
+journalctl -u sensor-nhargrex --since yesterday
 ```
 ## MQTT
 Besides Firestore, the service publishes the garage sensors to the Pi's Mosquitto broker, the same
@@ -38,8 +41,9 @@ home/garage/door/state      {"open":1} or {"open":0}   on every change and every
 home/garage/cam/state       {"recording":1} while recording a clip for the app, else 0; every minute
 home/garage/cam/status      ok
 ```
-The DHT22s are now only read for the old `sensors/<uid>` document, the notification text and the
-low-temperature warning; those go when notifications move to the hub.
+The DHT22s are now only read for the old `sensors/<uid>` document and the notification text; those
+go when notifications move to the hub. The low-temperature warning is sensor-bridge's, from the
+BME280 (the DHT22 sometimes gives a wild reading).
 The MQTT account (`garage`, which may only publish under `home/garage/`) is read from
 `~/.config/mqtt/garage.env` (`MQTT_USER=`, `MQTT_PASS=`), or the file named by `MQTT_ENV_FILE`.
 Without it the service runs as before, without MQTT.
