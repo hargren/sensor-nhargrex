@@ -31,7 +31,7 @@ Everything is under `sensors/<uid>/`, where `<uid>` is the owner's Firebase uid.
 | `devices/<board>-<type>` (e.g. `basement-climate`) | `name`, `icon`, `location`, `type`, `board`, `hub`, `online`, `status` (`ok` / `sensor_error` / `board_offline` / `stale`), `status_detail`, `status_since`, `readings`, `reading_time`, `changed` (when an event reading such as a door's `open` last changed; null if unknown), `trend` (e.g. `{"pressure_hpa": -1.8, "temp_f": 0.4}`: the change over the last 3 hours; empty for the first 3 hours), `range` (e.g. `{"temp_f": {"min": 58.1, "max": 67.9}}`: each measurement's lowest and highest over the last 24 hours), `range_since` (when the hours `range` covers start), `alert` (for a sensor with `temp_f`: `{"state": "normal" / "high" / "low", "since", "low_f", "high_f", "custom"}`, the thresholds in force and whether the app set them; null otherwise), `rssi`, `updated` | when its status changes, when the app asks for a refresh, when an event reading changes (a door's `open`), when its alert state changes, and when the app changes its thresholds |
 | `alerts/<device id>` | `low_f`, `high_f`: the device's own alert thresholds | by the app; the bridge only reads them |
 | `devices/<id>/hourly/<yyyyMMddHH>` (UTC hour) | `start`, `samples`, `stats: {reading: {min, avg, max}}` | once, when the hour is over |
-| `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `boards: {<board>: {online, since, info, last_seen}}`, `locations: {<location>: {name, icon}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes |
+| `hubs/<hub>` (e.g. `pi`) | `name`, `started`, `state` (`running` / `stopping`), `last_seen`, `answered`, `services`, `stats`, `network: {ssid, ip}`, `last_outage`, `boards: {<board>: {online, since, info, last_seen}}`, `locations: {<location>: {name, icon}}` | at start and stop, on a refresh, when a board goes on/offline or its info changes, after an outage |
 
 For a door, the hourly average of `open` is the fraction of the hour it was open. A sensor is
 `stale` when no reading has arrived for 10 minutes while its board is online. The
@@ -92,6 +92,18 @@ shared: after that the app is in charge, so someone the owner removed isn't adde
 states) are saved in `~/.local/state/sensor-bridge/state.json` every
 10 minutes and on stop, so the daily 07:05 reboot doesn't cut an hour short; an hour that ended
 while the bridge was stopped is written when it starts again.
+
+**Outages.** Every 30 s the bridge notes what the hub's Wi-Fi is doing (from NetworkManager) and
+whether its Firestore writes go through. When the hub can't reach Firestore for 2 minutes or more,
+it says why in `hubs/<hub>.last_outage` once it's back: `start`, `end`, `minutes`, `ssid`, `causes`
+(minutes of each: `no_address`, on Wi-Fi but no address from the router; `no_wifi`; `no_internet`,
+an address but no internet; `hub_off`, the hub off or the bridge not running) and a `summary`, also
+logged. The Wi-Fi device is `wlan0` unless the config says `wifi_device`.
+
+**Firestore listeners.** The refresh and alert-settings listeners are renewed every hour, but only
+once a quick read shows Firestore answering: a listener closed while offline leaves a thread behind
+that keeps reconnecting and starting threads until the service has none left. If the bridge ever has
+more than 100 threads it exits, and systemd starts it again.
 
 ## Files
 

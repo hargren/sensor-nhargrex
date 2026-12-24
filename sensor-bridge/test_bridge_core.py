@@ -555,5 +555,105 @@ class SavedState(BridgeTest):
         self.assertEqual(self.doc(writes, "devices/basement-climate/hourly/2026121509")["samples"], 5)
 
 
+
+ZURS = {"ssid": "Zurs-2. 4G", "ip": "192.168.0.118"}
+NO_ADDRESS = {"ssid": "Zurs-2. 4G", "ip": None}
+TICK = timedelta(seconds=30)
+
+
+class Outages(BridgeTest):
+    """The hub's own connection: an outage is reported in the hub document once Wi-Fi is back."""
+
+    def run_ticks(self, start, span, link, online):
+        """Ticks every 30 s from start for span; returns the time after the last and what came out."""
+        t, writes, lines = start, [], []
+        while t < start + span:
+            w, line = self.b.network(t, link, online)
+            writes += w
+            lines += [line] if line else []
+            t += TICK
+        return t, writes, lines
+
+    def test_no_address_for_hours(self):
+        self.b.network(T0, ZURS, True)
+        t, writes, lines = self.run_ticks(T0 + TICK, timedelta(hours=29), NO_ADDRESS, False)
+        self.assertEqual(writes, [])  # nothing to write while the hub can't reach Firestore
+        self.assertEqual(lines, ["connection lost: on Wi-Fi (Zurs-2. 4G) but no address from the router"])
+        # Wi-Fi is back: the report goes out (and shows whether Firestore is reachable)
+        writes, line = self.b.network(t, ZURS, None)
+        report = self.doc(writes, "hubs/pi")["last_outage"]
+        self.assertIsNone(line)
+        self.assertEqual(report["start"], T0)
+        self.assertEqual(report["causes"], {"no_address": 29 * 60})
+        self.assertEqual(report["summary"], "on Wi-Fi (Zurs-2. 4G) but no address from the router for 29 h 0 min")
+        self.assertEqual(self.doc(writes, "hubs/pi")["network"], ZURS)
+        # It went through: the outage is over, logged, and not written again
+        writes, line = self.b.network(t + TICK, ZURS, True)
+        self.assertEqual(writes, [])
+        self.assertTrue(line.startswith("back online after 29 h 0 min: on Wi-Fi (Zurs-2. 4G)"), line)
+        self.assertIsNone(self.b.outage)
+
+    def test_report_that_fails_is_written_again(self):
+        self.b.network(T0, ZURS, True)
+        t, _, _ = self.run_ticks(T0 + TICK, timedelta(minutes=30), NO_ADDRESS, None)
+        writes, _ = self.b.network(t, ZURS, None)
+        self.assertEqual(len(writes), 1)
+        # Wi-Fi is back but the internet isn't: the report write failed
+        t, writes, _ = self.run_ticks(t + TICK, timedelta(minutes=10), ZURS, False)
+        self.assertEqual(writes, [])
+        writes, line = self.b.network(t, ZURS, True)
+        report = self.doc(writes, "hubs/pi")["last_outage"]
+        self.assertEqual(report["causes"], {"no_address": 30, "no_internet": 10})
+        self.assertIn("had an address but no internet for 10 min", report["summary"])
+        self.assertIsNotNone(line)
+
+    def test_no_internet_alone(self):
+        self.b.network(T0, ZURS, True)
+        t, writes, lines = self.run_ticks(T0 + TICK, timedelta(minutes=5), ZURS, False)
+        self.assertEqual(lines, ["connection lost: had an address but no internet"])
+        writes, line = self.b.network(t, ZURS, True)
+        self.assertEqual(self.doc(writes, "hubs/pi")["last_outage"]["causes"], {"no_internet": 5})
+        self.assertTrue(line.startswith("back online after 5 min"))
+
+    def test_short_outage_only_logged(self):
+        self.b.network(T0, ZURS, True)
+        t, _, _ = self.run_ticks(T0 + TICK, timedelta(minutes=1), {"ssid": None, "ip": None}, None)
+        writes, line = self.b.network(t, ZURS, None)
+        self.assertEqual(writes, [])
+        self.assertTrue(line.startswith("back online after 1 min: not on Wi-Fi for 1 min"), line)
+
+    def test_link_unknown_goes_by_the_writes(self):
+        self.assertEqual(self.b.network(T0, None, None), ([], None))
+        writes, line = self.b.network(T0 + TICK, None, False)
+        self.assertEqual(line, "connection lost: had an address but no internet")
+
+    def test_hub_off_from_the_state_file(self):
+        self.b.network(T0, ZURS, True)
+        state = json.loads(json.dumps(self.b.save_state(T0)))
+        b = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=20))
+        b.load_state(state, T0 + timedelta(minutes=20))
+        writes, line = b.network(T0 + timedelta(minutes=20, seconds=30), ZURS, True)
+        report = [w for w in writes if w.path == "sensors/uid1/hubs/pi"][0].data["last_outage"]
+        self.assertEqual(report["causes"], {"hub_off": 20})
+        self.assertEqual(report["summary"], "the hub was off or the bridge wasn't running for 20 min")
+
+    def test_quick_restart_is_not_an_outage(self):
+        state = json.loads(json.dumps(self.b.save_state(T0)))
+        b = Bridge("uid1", "pi", "Raspberry Pi", T0 + timedelta(minutes=1))
+        b.load_state(state, T0 + timedelta(minutes=1))
+        self.assertIsNone(b.outage)
+        self.assertEqual(b.network(T0 + timedelta(minutes=1, seconds=30), ZURS, True), ([], None))
+
+    def test_outage_going_on_when_stopped_carries_on(self):
+        self.b.network(T0, ZURS, True)
+        t, _, _ = self.run_ticks(T0 + TICK, timedelta(hours=2), NO_ADDRESS, None)
+        state = json.loads(json.dumps(self.b.save_state(t)))
+        b = Bridge("uid1", "pi", "Raspberry Pi", t + timedelta(minutes=1))
+        b.load_state(state, t + timedelta(minutes=1))  # a quick restart, but during an outage
+        writes, _ = b.network(t + timedelta(minutes=1, seconds=30), ZURS, True)
+        report = [w for w in writes if w.path == "sensors/uid1/hubs/pi"][0].data["last_outage"]
+        self.assertEqual(report["causes"], {"no_address": 120, "hub_off": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

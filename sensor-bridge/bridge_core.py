@@ -60,6 +60,16 @@ ALERT_LIMITS = (-60.0, 200.0)  # thresholds outside this are ignored
 # send alert after alert.
 ALERT_HYSTERESIS_F = 3.0
 ALERT_QUIET = timedelta(hours=1)  # at most one "too hot" (or "too cold") alert per sensor per hour
+# The hub's own connection: what Wi-Fi was doing (sampled every tick) and whether Firestore writes
+# went through. An outage is reported in the hub document (last_outage) once writes go through
+# again, if it lasted at least OUTAGE_MIN; shorter ones are only logged.
+OUTAGE_MIN = timedelta(minutes=2)
+OUTAGE_CAUSES = {  # in the order the summary gives them
+    "no_address": "on Wi-Fi{ssid} but no address from the router",
+    "no_wifi": "not on Wi-Fi",
+    "no_internet": "had an address but no internet",
+    "hub_off": "the hub was off or the bridge wasn't running",
+}
 _NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _META = {"rssi", "uptime_s", "ts"}  # fields of a state message that are not readings
 
@@ -214,6 +224,9 @@ class Bridge:
         self.alert_settings: dict[str, dict] = {}  # device id -> {"low_f", "high_f"}
         self.pending_alerts: dict[str, dict] = {}  # alert states restored from the state file
         self.alerts: list[Alert] = []  # notifications to send: see take_alerts
+        # The hub's connection (see network): the outage in progress, if any, and the last sample
+        self.outage: Outage | None = None
+        self.net_seen: datetime | None = None
 
     # ----- events in, writes out
 
@@ -359,6 +372,37 @@ class Bridge:
             writes.append(self._device_write(d, now))
         return writes
 
+    def network(self, now: datetime, link: dict | None, online: bool | None) -> tuple[list[Write], str | None]:
+        """Call every tick, before writing. link: the hub's Wi-Fi, {"ssid": ... or None, "ip": ... or
+        None}, or None if it couldn't be read. online: whether the Firestore writes since the last
+        tick went through (None if there were none). Returns the writes (the hub document's
+        last_outage, once Wi-Fi is back) and a line for the log when an outage starts or ends."""
+        kind = net_kind(link, online)
+        since, self.net_seen = self.net_seen or now, now
+        o = self.outage
+        if kind != "ok":
+            if o is None:
+                self.outage = Outage(start=since)
+                self.outage.add(kind, now - since, link)
+                return [], f"connection lost: {OUTAGE_CAUSES[kind].format(ssid=ssid_part(link))}"
+            o.add(kind, now - since, link)
+            o.end, o.reported = None, False
+            return [], None
+        if o is None:
+            return [], None
+        if o.end is None:
+            o.end = now
+            if online is not True and o.length() >= OUTAGE_MIN:
+                # Wi-Fi looks fine again: write the report, which shows whether the internet is too
+                o.reported = True
+                return [self._outage_write(now, o, link)], None
+        # Writes go through again (or there was nothing to write and Wi-Fi is fine)
+        self.outage = None
+        line = f"back online after {fmt_duration(o.length())}: {o.summary()}"
+        if o.reported or o.length() < OUTAGE_MIN:
+            return [], line
+        return [self._outage_write(now, o, link)], line
+
     def set_alert_settings(self, settings: dict[str, dict], now: datetime) -> list[Write]:
         """The devices' own thresholds, from the app: device id -> {"low_f": 40, "high_f": 95}. Replaces
         the previous ones; a device left out (or with unusable numbers) goes back to the defaults. The
@@ -385,7 +429,7 @@ class Bridge:
 
     # ----- state kept across restarts (the Pi reboots daily at 07:05)
 
-    def save_state(self) -> dict:
+    def save_state(self, now: datetime | None = None) -> dict:
         hours = {i: h.to_json() for i, h in self.pending_hours.items()}
         hours.update({d.id: d.hour.to_json() for d in self.devices.values() if d.hour is not None})
         changed = dict(self.pending_changed)
@@ -409,7 +453,9 @@ class Bridge:
             for d in self.devices.values() if d.alert is not None
         })
         return {"version": 1, "hours": hours, "changed": changed_json, "history": history_json,
-                "ranges": ranges_json, "alerts": alerts, "rebooted": self.rebooted}
+                "ranges": ranges_json, "alerts": alerts, "rebooted": self.rebooted,
+                "saved_at": now.isoformat() if now else None,
+                "outage": self.outage.to_json() if self.outage else None}
 
     def load_state(self, state: dict, now: datetime) -> list[Write]:
         """Restores hours in progress (an hour that ended while the bridge was stopped is written now),
@@ -441,6 +487,16 @@ class Bridge:
         rebooted = state.get("rebooted")
         if isinstance(rebooted, (int, float)) and not isinstance(rebooted, bool):
             self.rebooted = rebooted
+        # An outage that was going on when the bridge stopped, and the time it wasn't running (the
+        # hub off, or rebooting): both go in the next outage report.
+        o = Outage.from_json(state["outage"]) if state.get("outage") else None
+        if state.get("saved_at"):
+            saved_at = datetime.fromisoformat(state["saved_at"])
+            gap = now - saved_at
+            if gap >= OUTAGE_MIN or (o is not None and gap > timedelta()):
+                o = o or Outage(start=saved_at)
+                o.add("hub_off", gap, None)
+        self.outage, self.net_seen = o, now
         return writes
 
     # ----- internals
@@ -641,12 +697,81 @@ class Bridge:
             for i in sorted(ids)
         }
 
+    def _outage_write(self, now: datetime, o: Outage, link: dict | None) -> Write:
+        return self._hub_write(now, boards=False, last_outage=o.doc(), network=link_doc(link))
+
     def _hub_write(self, now: datetime, boards: bool = True, **extra) -> Write:
         data = {"name": self.hub_name, "started": self.started, "last_seen": now,
                 "locations": self._locations_doc(), **extra}
         if boards:  # left out at start, so the last known boards stay until their messages arrive
             data["boards"] = {b.id: b.doc() for b in self.boards.values()}
         return Write(f"{self.base}/hubs/{self.hub_id}", data, merge=sorted(data))
+
+
+def net_kind(link: dict | None, online: bool | None) -> str:
+    """What the connection is doing: "ok", or one of OUTAGE_CAUSES."""
+    if link is not None:
+        if not link.get("ssid"):
+            return "no_wifi"
+        if not link.get("ip"):
+            return "no_address"
+    return "no_internet" if online is False else "ok"
+
+
+def ssid_part(link: dict | None) -> str:
+    return f" ({link['ssid']})" if link and link.get("ssid") else ""
+
+
+def link_doc(link: dict | None) -> dict:
+    return {"ssid": (link or {}).get("ssid"), "ip": (link or {}).get("ip")}
+
+
+def fmt_duration(t: timedelta) -> str:
+    """"29 h 5 min", "45 min", "under a minute"."""
+    minutes = int(t.total_seconds() // 60)
+    if minutes < 1:
+        return "under a minute"
+    h, m = divmod(minutes, 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+@dataclass
+class Outage:
+    """A time the hub couldn't reach Firestore, with how long each cause lasted."""
+
+    start: datetime
+    end: datetime | None = None  # set when Wi-Fi is back; None while it lasts
+    times: dict = field(default_factory=dict)  # cause (OUTAGE_CAUSES) -> timedelta
+    ssid: str | None = None  # the Wi-Fi it was on, if any
+    reported: bool = False  # the report has been written once Wi-Fi was back
+
+    def add(self, kind: str, span: timedelta, link: dict | None) -> None:
+        self.times[kind] = self.times.get(kind, timedelta()) + max(span, timedelta())
+        if link and link.get("ssid"):
+            self.ssid = link["ssid"]
+
+    def length(self) -> timedelta:
+        return (self.end or self.start) - self.start
+
+    def summary(self) -> str:
+        ssid = f" ({self.ssid})" if self.ssid else ""
+        parts = [f"{OUTAGE_CAUSES[k].format(ssid=ssid)} for {fmt_duration(self.times[k])}"
+                 for k in OUTAGE_CAUSES if self.times.get(k, timedelta()) > timedelta()]
+        return "; ".join(parts) or "no details"
+
+    def doc(self) -> dict:
+        return {"start": self.start, "end": self.end, "minutes": int(self.length().total_seconds() // 60),
+                "ssid": self.ssid, "summary": self.summary(),
+                "causes": {k: int(t.total_seconds() // 60) for k, t in self.times.items()}}
+
+    def to_json(self) -> dict:
+        return {"start": self.start.isoformat(), "ssid": self.ssid,
+                "times": {k: t.total_seconds() for k, t in self.times.items()}}
+
+    @classmethod
+    def from_json(cls, d: dict) -> Outage:
+        return cls(start=datetime.fromisoformat(d["start"]), ssid=d.get("ssid"),
+                   times={k: timedelta(seconds=float(v)) for k, v in d.get("times", {}).items() if k in OUTAGE_CAUSES})
 
 
 def _thresholds(s: dict) -> dict | None:

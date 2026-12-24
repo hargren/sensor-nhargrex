@@ -15,6 +15,7 @@ import queue
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,12 @@ TOPICS = ["home/+/status", "home/+/info", "home/+/+/state", "home/+/+/status"]
 TICK_S = 30  # write completed hours, spot stale sensors, retry failed writes
 SAVE_STATE_S = 10 * 60  # save the hours in progress (also saved on stop)
 REWATCH_S = 60 * 60  # renew the Firestore listener now and then, in case it has quietly died
+# ... but only when Firestore answers: a listener closed while offline leaves a thread behind that
+# keeps reconnecting and starting threads, until the service has none left (December 2026).
+REWATCH_RETRY_S = 5 * 60
+# If threads pile up anyway, exit; systemd starts the bridge again (Restart=always), clean. Normally
+# about 13; systemd allows a Pi Zero's service 171.
+THREAD_LIMIT = 100
 BURST_WAIT_S = 0.2  # messages arriving this close together are handled (and written) together
 BURST_MAX = 200
 ALERT_RETRY_FOR = timedelta(hours=1)  # keep retrying an alert that couldn't be sent for this long
@@ -49,6 +56,35 @@ def read_env_file(path: Path) -> dict[str, str]:
             key, value = line.split("=", 1)
             values[key.removeprefix("export ").strip()] = value.strip().strip("'\"")
     return values
+
+
+def thread_count() -> int:
+    """This process's threads, as systemd counts them (gRPC's own included)."""
+    try:
+        return len(os.listdir("/proc/self/task"))
+    except OSError:
+        return threading.active_count()
+
+
+def wifi_link(device: str = "wlan0") -> dict | None:
+    """The hub's Wi-Fi from NetworkManager: {"ssid": ... or None, "ip": ... or None}, or None if it
+    can't be read. While NetworkManager is (re)connecting, the SSID is the one it's joining."""
+    def nmcli(*args) -> list[str]:
+        r = subprocess.run(["nmcli", "-t", "-g", *args], capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            raise OSError(r.stderr.strip())
+        return r.stdout.splitlines()
+
+    try:
+        state, connection, *ips = nmcli("GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS", "dev", "show", device) + ["", ""]
+        code = int(state.split()[0]) if state.split() else 0
+        if code < 40 or not connection:  # 30 disconnected, 20 unavailable: not on (or joining) Wi-Fi
+            return {"ssid": None, "ip": None}
+        ssid = (nmcli("802-11-wireless.ssid", "con", "show", connection) or [connection])[0] or connection
+        ip = next((a.split("|")[0].split("/")[0] for a in ips if a), None)
+        return {"ssid": ssid, "ip": ip}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def system_info(services: list[str]) -> dict:
@@ -75,7 +111,7 @@ def system_info(services: list[str]) -> dict:
         stats["uptime_s"] = int(float(Path("/proc/uptime").read_text().split()[0]))
     except (OSError, KeyError, ValueError):
         pass
-    return {"services": states, "stats": stats}
+    return {"services": states, "stats": stats, "network": wifi_link()}
 
 
 class Firestore:
@@ -90,6 +126,7 @@ class Firestore:
         self.db = firestore.client()
         self.dry_run = dry_run
         self.pending: dict[str, Write] = {}
+        self.online: bool | None = None  # whether the last write went through; see take_online
 
     def commit(self, writes: list[Write]) -> None:
         for w in writes:
@@ -113,9 +150,27 @@ class Firestore:
                 b.set(self.db.document(w.path), w.data, merge=w.merge)
             b.commit()
             self.pending.clear()
+            self.online = True
             log.info("wrote %s", names)
         except Exception as e:  # network trouble etc.: keep them and retry on the next tick
+            self.online = False
             log.warning("Firestore write failed (%s); will retry: %s", e, names)
+
+    def take_online(self) -> bool | None:
+        """Whether the last write since the previous call went through (None: nothing was written)."""
+        online, self.online = self.online, None
+        return online
+
+    def reachable(self, uid: str) -> bool:
+        """Whether Firestore answers now: one quick read, no retries."""
+        if self.dry_run:
+            return True
+        try:
+            self.db.collection("sensorsRefreshRequest").document(uid).get(timeout=15, retry=None)
+            return True
+        except Exception as e:
+            log.info("Firestore not reachable (%s)", str(e)[:120])
+            return False
 
     def watch_refresh(self, uid: str, events: queue.Queue):
         """Listens to sensorsRefreshRequest/<uid>, the document the app writes when it opens."""
@@ -245,7 +300,7 @@ def save_state(path: Path, bridge: Bridge) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(bridge.save_state()))
+        tmp.write_text(json.dumps(bridge.save_state(utcnow())))
         tmp.replace(path)
     except OSError as e:
         log.warning("could not save %s: %s", path, e)
@@ -276,6 +331,7 @@ def main() -> int:
         raise SystemExit("no uid: set uid in the config file or GOOGLE_USER_ID")
     creds = read_env_file(Path(cfg.get("mqtt_env", "~/.config/mqtt/bridge.env")).expanduser())
     services = cfg.get("services", ["mosquitto", "sensor-nhargrex", "sensor-bridge"])
+    wifi = cfg.get("wifi_device", "wlan0")
     # Reboot the hub when the app asks (r_cmd 3): only where no door service does it (az-hub).
     reboots = cfg.get("reboot", False) is True
     # Shut the hub down when the app asks (r_cmd 4): on every hub, unless the config says not to.
@@ -366,6 +422,10 @@ def main() -> int:
             mono = time.monotonic()
             alerts = bridge.take_alerts()
             if mono - last_tick >= TICK_S:
+                net_writes, line = bridge.network(now, wifi_link(wifi), store.take_online())
+                if line:
+                    (log.warning if line.startswith("connection lost") else log.info)("%s", line)
+                writes += net_writes
                 writes += bridge.tick(now)
                 last_tick = mono
                 store.commit(writes)  # also retries anything that failed
@@ -379,15 +439,24 @@ def main() -> int:
                 save_state(args.state, bridge)
                 last_save = mono
             if mono - watched_at >= REWATCH_S:
-                for w in watches:
-                    w.unsubscribe()
-                watches = [store.watch_refresh(uid, events), store.watch_alert_settings(uid, events)]
-                watched_at = mono
+                if store.reachable(uid):
+                    for w in watches:
+                        w.unsubscribe()
+                    watches = [store.watch_refresh(uid, events), store.watch_alert_settings(uid, events)]
+                    watched_at = mono
+                else:  # keep the listeners we have (they reconnect by themselves) and try later
+                    watched_at = mono - REWATCH_S + REWATCH_RETRY_S
+            if (n := thread_count()) > THREAD_LIMIT:
+                log.error("%d threads: exiting so systemd starts the bridge again", n)
+                return 1
     finally:
         save_state(args.state, bridge)
         store.commit(bridge.stop(utcnow()))
         for w in watches:
-            w.unsubscribe()
+            try:
+                w.unsubscribe()
+            except Exception as e:  # e.g. no threads left
+                log.warning("couldn't close a Firestore listener: %s", e)
         client.loop_stop()
         client.disconnect()
         log.info("stopped")
