@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sensors admin</title>
+<style>
+:root{--bg:#f6f6f3;--card:#fff;--text:#1f1f1c;--muted:#6b6b63;--line:#e3e3dc;--soft:#f0f0ea;
+--ok:#0f7d5e;--okbg:#e3f4ec;--bad:#b42318;--badbg:#fdecea;--warn:#7a4b00;--warnbg:#fff4e5;--accent:#1f6feb}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--card:#1f1f1c;--text:#ecece6;--muted:#9a9a90;--line:#33332e;--soft:#272724;
+--ok:#4cc79b;--okbg:#17342a;--bad:#f2867c;--badbg:#3a1d1a;--warn:#f0c477;--warnbg:#3a2d14;--accent:#6ea8fe}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px}
+header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:20px;margin:0}.sub{color:var(--muted)}
+header .sp{flex:1}
+button{font:inherit;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 11px;cursor:pointer}
+button:hover{border-color:var(--muted)}button:disabled{opacity:.5;cursor:default}
+button.primary{background:var(--text);color:var(--bg);border-color:var(--text)}
+button.link{border:0;background:none;color:var(--muted);padding:2px 4px}button.link:hover{color:var(--bad)}
+input[type=email],input[type=text]{font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;min-width:0}
+.site{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.site-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.site-head h2{font-size:17px;margin:0}
+.owner{color:var(--muted);font-size:13px}
+.pill{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600;white-space:nowrap}
+.pill.ok{background:var(--okbg);color:var(--ok)}.pill.bad{background:var(--badbg);color:var(--bad)}
+.pill.warn{background:var(--warnbg);color:var(--warn)}.pill.off{background:var(--soft);color:var(--muted)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 6px;font-weight:600}
+.facts{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:0}
+.facts dt{color:var(--muted)}.facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse}
+td,th{padding:6px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{font-size:12px;color:var(--muted);font-weight:600}
+tr:last-child td{border-bottom:0}
+td.c,th.c{text-align:center;width:64px}td.r{text-align:right;width:40px}
+.muted{color:var(--muted)}.small{font-size:12px}
+.add{display:flex;gap:6px;margin-top:8px}.add input{flex:1}
+.block{margin-top:16px}
+.note{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:12px}
+.err{background:var(--badbg);color:var(--bad);border-radius:8px;padding:8px 12px;margin-bottom:12px}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:8px 14px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.on{opacity:1}
+.sw{position:relative;display:inline-block;width:34px;height:20px}
+.sw input{opacity:0;width:0;height:0;position:absolute}
+.sw span{position:absolute;inset:0;background:var(--line);border-radius:999px;transition:.15s;cursor:pointer}
+.sw span:before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;background:var(--card);border-radius:50%;transition:.15s}
+.sw input:checked+span{background:var(--accent)}.sw input:checked+span:before{transform:translateX(14px)}
+.sw input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
+.sw input:disabled+span{opacity:.5;cursor:default}
+</style></head><body><main>
+<header><h1>Sensors admin</h1><span class="sub" id="sub">Loading…</span><span class="sp"></span>
+<button id="reload" type="button">Refresh</button></header>
+<div id="msg"></div>
+<div id="sites"></div>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let data = null, busy = false;
+
+// ----- Formatting
+const ms = s => s ? new Date(s).getTime() : NaN;
+function ago(s) {
+  const t = ms(s); if (isNaN(t)) return "never";
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return m + " min ago";
+  const h = Math.round(m / 60); if (h < 36) return h + " h ago";
+  return Math.round(h / 24) + " days ago";
+}
+const when = s => isNaN(ms(s)) ? "" : new Date(s).toLocaleString(undefined, {weekday:"short", month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+const at = s => `<span title="${esc(when(s))}">${esc(ago(s))}</span>`;
+function span(sec) {
+  if (sec == null) return "";
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+function reading(dev) {
+  const r = dev.readings || {};
+  if (dev.type === "door" && "open" in r) return r.open ? "Open" : "Closed";
+  if (dev.type === "cam" && "recording" in r) return r.recording ? "Recording" : "Idle";
+  const parts = [];
+  if (r.temp_f != null) parts.push(r.temp_f.toFixed(1) + " °F");
+  if (r.humidity != null) parts.push(Math.round(r.humidity) + "% RH");
+  if (!parts.length) for (const [k, v] of Object.entries(r)) parts.push(`${k} ${v}`);
+  return parts.join(" · ");
+}
+
+// ----- Hub health: the hourly summaries are the heartbeat (the hub document only changes on a change)
+function hubState(site) {
+  const hub = site.hub;
+  if (!hub) return {cls: "off", text: "No hub"};
+  const last = Math.max(ms(site.last_hourly) || 0, ms(hub.last_seen) || 0);
+  if (hub.state && hub.state !== "running") return {cls: "warn", text: hub.state[0].toUpperCase() + hub.state.slice(1)};
+  if (Date.now() - last > 75 * 60000) return {cls: "bad", text: "Not heard from " + ago(new Date(last).toISOString())};
+  return {cls: "ok", text: "Online"};
+}
+const lastHeard = site => {
+  const t = Math.max(ms(site.last_hourly) || 0, ms(site.hub?.last_seen) || 0);
+  return t ? new Date(t).toISOString() : null;
+};
+
+// ----- Rendering
+function hubFacts(site) {
+  const h = site.hub; if (!h) return `<p class="muted">This account has a sharing list but no hub.</p>`;
+  const st = h.stats || {}, net = h.network || {}, out = h.last_outage;
+  const down = Object.entries(h.services || {}).filter(([, v]) => v !== "active");
+  const rows = [
+    ["Last heard", at(lastHeard(site))],
+    ["Network", net.ssid ? `${esc(net.ssid)} <span class="muted">${esc(net.ip || "no address")}</span>` : `<span class="muted">not reported</span>`],
+    ["Up for", esc(span(st.uptime_s)) + (h.started ? ` <span class="muted small">since ${esc(when(h.started))}</span>` : "")],
+    ["Services", down.length ? down.map(([k, v]) => `<span class="pill bad">${esc(k)}: ${esc(v)}</span>`).join(" ")
+                             : `<span class="muted">${Object.keys(h.services || {}).map(esc).join(", ") || "none reported"}</span>`],
+    ["Last outage", out ? `${esc(out.summary || out.minutes + " min")} <span class="muted small">${esc(when(out.end || out.start))}</span>` : `<span class="muted">none recorded</span>`],
+    ["Pi", [st.cpu_temp_c != null && st.cpu_temp_c.toFixed(0) + " °C", st.mem_used_mb != null && st.mem_used_mb + " MB used",
+            st.disk_free_gb != null && st.disk_free_gb + " GB free"].filter(Boolean).map(esc).join(" · ")],
+  ];
+  return `<dl class="facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+}
+
+function boardsTable(site) {
+  const boards = Object.entries(site.hub?.boards || {});
+  if (!boards.length) return "";
+  return `<div class="block"><h3>Boards</h3><table><tr><th>Board</th><th>State</th><th>Firmware</th><th>Address</th></tr>${
+    boards.map(([id, b]) => {
+      const i = b.info || {};
+      return `<tr><td>${esc(id)} <span class="muted small">${esc(i.chip || i.service || "")}</span></td>
+        <td>${b.online ? `<span class="pill ok">Online</span>` : `<span class="pill bad">Offline</span> <span class="small muted">${at(b.since || b.last_seen)}</span>`}</td>
+        <td>${esc(i.firmware || i.version || "")}</td><td class="muted">${esc(i.ip || "")}</td></tr>`;
+    }).join("")}</table></div>`;
+}
+
+function devicesTable(site) {
+  if (!site.devices.length) return "";
+  const places = site.hub?.locations || {};
+  return `<div class="block"><h3>Sensors</h3><table><tr><th>Sensor</th><th>Reading</th><th>State</th></tr>${
+    site.devices.map(d => {
+      const place = places[d.location]?.name || d.location || "";
+      const a = d.alert, alarm = a && a.state && a.state !== "normal";
+      const state = !d.online ? `<span class="pill bad">Offline</span>`
+        : d.status !== "ok" ? `<span class="pill warn" title="${esc(d.status_detail)}">${esc(d.status)}</span>`
+        : alarm ? `<span class="pill bad">${esc(a.state)}</span>` : `<span class="pill ok">OK</span>`;
+      const limits = a ? `<div class="small muted">alerts below ${a.low_f}° / above ${a.high_f}°</div>` : "";
+      return `<tr><td>${esc(place)} ${esc(d.name || d.id)}${limits}</td>
+        <td>${esc(reading(d))} <div class="small muted">${at(d.reading_time)}</div></td><td>${state}</td></tr>`;
+    }).join("")}</table></div>`;
+}
+
+function sharing(site) {
+  const o = esc(site.owner);
+  const rows = site.people.map(p => {
+    const e = esc(p.email);
+    return `<tr><td style="overflow-wrap:anywhere">${e}</td>
+      <td class="c"><label class="sw" title="Gets this site's alerts"><input type="checkbox" data-act="notify" data-owner="${o}" data-email="${e}" ${p.notify ? "checked" : ""} aria-label="Alerts for ${e}"><span></span></label></td>
+      <td class="c"><label class="sw" title="Can reboot and shut down the hub"><input type="checkbox" data-act="admin" data-owner="${o}" data-email="${e}" ${p.admin ? "checked" : ""} aria-label="Admin for ${e}"><span></span></label></td>
+      <td class="r"><button type="button" class="link" data-act="unshare" data-owner="${o}" data-email="${e}" title="Stop sharing" aria-label="Stop sharing with ${e}">✕</button></td></tr>`;
+  }).join("");
+  return `<h3>Shared with</h3>
+    ${site.people.length ? `<table><tr><th>Email</th><th class="c">Alerts</th><th class="c">Admin</th><th></th></tr>${rows}</table>`
+                         : `<p class="muted">Not shared with anyone. Only the owner sees it.</p>`}
+    <form class="add" data-owner="${o}"><input type="email" required placeholder="Google email" aria-label="Email to share ${esc(site.name)} with" autocomplete="off">
+    <button class="primary" type="submit">Share</button></form>
+    <p class="small muted">Works before they sign in: the site shows up in their app when they do, with alerts on.</p>`;
+}
+
+function render() {
+  if (!data) return;
+  $("#sub").textContent = `Signed in as ${data.me === "local" ? "you (local, gcloud)" : data.me} · ${data.sites.length} accounts · updated ${new Date(data.now).toLocaleTimeString()}`;
+  const hubs = data.sites.filter(s => s.hub), rest = data.sites.filter(s => !s.hub);
+  $("#sites").innerHTML = hubs.map(site => {
+    const st = hubState(site);
+    return `<section class="site">
+      <div class="site-head"><h2>${esc(site.name || "Unnamed site")}</h2>
+        <button type="button" class="link" data-act="rename" data-owner="${esc(site.owner)}" data-name="${esc(site.name)}" title="Rename" aria-label="Rename ${esc(site.name)}">✎</button>
+        <span class="pill ${st.cls}">${esc(st.text)}</span>
+        <span class="owner">owner ${esc(site.owner_name || "")} ${site.owner_email ? "&lt;" + esc(site.owner_email) + "&gt;" : esc(site.owner)}</span></div>
+      <div class="cols"><div><h3>Hub</h3>${hubFacts(site)}${boardsTable(site)}</div>
+        <div>${sharing(site)}${devicesTable(site)}</div></div></section>`;
+  }).join("") + (rest.length ? `<section class="site"><h3>Accounts without a hub</h3><table>${
+    rest.map(s => `<tr><td>${esc(s.owner_name)} <span class="muted">${esc(s.owner_email || s.owner)}</span></td>
+      <td class="muted">${s.people.length ? "shares with " + s.people.map(p => esc(p.email)).join(", ") : "shares with no one"}</td></tr>`).join("")
+  }</table></section>` : "");
+}
+
+// ----- Talking to the server
+function toast(text) { const t = $("#toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 2500); }
+function showError(text) { $("#msg").innerHTML = text ? `<div class="err">${esc(text)}</div>` : ""; }
+
+async function load() {
+  $("#reload").disabled = true;
+  try {
+    const r = await fetch("/api/sites", {cache: "no-store"});
+    const j = await r.json().catch(() => ({error: r.status + " " + r.statusText}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    data = j; showError(""); render();
+  } catch (e) { showError("Couldn't load the sites: " + e.message); $("#sub").textContent = ""; }
+  finally { $("#reload").disabled = false; }
+}
+
+async function post(action, body, done) {
+  if (busy) return; busy = true;
+  try {
+    const r = await fetch("/api/" + action, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json().catch(() => ({error: r.status + " " + r.statusText}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    toast(done); showError("");
+  } catch (e) { showError(e.message); }
+  finally { busy = false; await load(); }
+}
+
+$("#reload").addEventListener("click", load);
+document.addEventListener("change", e => {
+  const el = e.target; if (!el.matches("input[data-act]")) return;
+  const {act, owner, email} = el.dataset, on = el.checked;
+  if (act === "admin" && on && !confirm(`Let ${email} reboot and shut down this hub?`)) { el.checked = false; return; }
+  post("set", {owner, email, field: act, on}, `${act === "admin" ? "Admin" : "Alerts"} ${on ? "on" : "off"} for ${email}`);
+});
+document.addEventListener("click", e => {
+  const el = e.target.closest("button[data-act]"); if (!el) return;
+  const {act, owner, email} = el.dataset;
+  if (act === "unshare" && confirm(`Stop sharing this site with ${email}?`)) post("unshare", {owner, email}, `Stopped sharing with ${email}`);
+  if (act === "rename") {
+    const name = prompt("Site name, as viewers see it in the app:", el.dataset.name || "");
+    if (name != null && name.trim() && name.trim() !== el.dataset.name) post("rename", {owner, name: name.trim()}, "Renamed");
+  }
+});
+document.addEventListener("submit", e => {
+  const f = e.target.closest("form.add"); if (!f) return; e.preventDefault();
+  const email = f.querySelector("input").value.trim().toLowerCase(); if (!email) return;
+  post("share", {owner: f.dataset.owner, email}, `Shared with ${email}`);
+});
+// every 2 minutes, unless someone is typing an email (a refresh would clear it)
+setInterval(() => { if (!busy && !document.hidden && !document.activeElement?.matches("input[type=email]")) load(); }, 120000);
+load();
+</script></body></html>

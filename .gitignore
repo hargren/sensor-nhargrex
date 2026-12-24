@@ -59,3 +59,6 @@ sensor-esp32/cfg.toml
 
 # PDF printouts of the READMEs (the .md is the source)
 README.pdf
+
+# Python virtualenvs
+.venv/

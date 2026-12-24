@@ -1,0 +1,6 @@
+# Only these go to Cloud Build.
+*
+!Dockerfile
+!requirements.txt
+!server.py
+!index.html

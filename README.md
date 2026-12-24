@@ -36,6 +36,10 @@ GND         --> 5
 GPIO PIN 17 --> 6 -- used for interrupt on thread 1 and commands on thread 2
 GPIO PIN 27 --> 7 -- used for DHT22 data pin
 ```
+## Admin web page
+
+Every site's hub, sensors and sharing on one page: see [sensor-cloud/admin](sensor-cloud/admin/README.md).
+
 ## GCloud Untilites
 ```
 gcloud init
