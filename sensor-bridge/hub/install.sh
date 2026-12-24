@@ -1,7 +1,8 @@
 #!/bin/bash
 # Sets up a Raspberry Pi as a sensor hub like az-hub: Mosquitto for the boards, the bridge to
-# Firestore, mDNS, the firewall, SSH hardening, automatic security updates and capped persistent
-# logs. Not for the Pi 4 that runs the door service (it refuses to run there).
+# Firestore, mDNS, the firewall, SSH hardening, automatic security updates, capped persistent
+# logs and the hardware watchdog. Not for the Pi 4 that runs the door service (it refuses to run
+# there).
 #
 # Run it on the hub, as the hub's user (with passwordless sudo, as Raspberry Pi Imager sets up),
 # from ~/sensor-nhargrex/sensor-bridge/hub (hub/push.sh puts it there). Safe to run again: it
@@ -99,6 +100,9 @@ tailscale_here=0; command -v tailscale >/dev/null && tailscale_here=1
 
 step "Logs: kept across reboots, at most 100 MB"
 install_file "$files/journald-persistent.conf" /etc/systemd/journald.conf.d/persistent.conf 644 root:root journald
+
+step "Hardware watchdog: reset the hub if it hangs"
+install_file "$files/watchdog.conf" /etc/systemd/system.conf.d/watchdog.conf 644 root:root watchdog
 
 step "Automatic security updates"
 install_file "$files/20auto-upgrades" /etc/apt/apt.conf.d/20auto-upgrades 644 root:root upgrades
@@ -241,6 +245,7 @@ systemctl is-enabled -q systemd-time-wait-sync 2>/dev/null && say "  ok       sy
 if did journald; then
     svc restart systemd-journald; run sudo journalctl --flush
 fi
+did watchdog && svc daemon-reexec   # systemd reads system.conf.d again and starts the watchdog
 if did ssh; then
     sudo sshd -t && svc reload ssh
 fi
