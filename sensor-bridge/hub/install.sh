@@ -65,7 +65,7 @@ install_file() {
     if ((check)); then
         say "  differs  $dest"
         sudo test -f "$dest" && { sudo diff -u "$dest" "$src" | sed 's/^/           /' || true; }
-        return
+        return 0   # a new file: the test above failed, which mustn't end the script (set -e)
     fi
     sudo test -f "$dest" && sudo cp -p "$dest" "$dest.bak-$stamp"
     sudo install -D -m "$mode" -o "${owner%:*}" -g "${owner#*:}" "$src" "$dest"
