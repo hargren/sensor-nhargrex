@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,8 +33,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Memory
@@ -83,6 +83,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -96,7 +98,6 @@ import com.nhargrex.sensor.data.Board
 import com.nhargrex.sensor.data.Clip
 import com.nhargrex.sensor.data.Device
 import com.nhargrex.sensor.data.HourSummary
-import com.nhargrex.sensor.data.LowHigh
 import com.nhargrex.sensor.data.defaultName
 import kotlinx.coroutines.launch
 
@@ -466,31 +467,40 @@ private fun AlertLine(d: Device) {
     }
 }
 
-/** The last 24 hours' highs (↑) and lows (↓), each value next to its reading's icon, lined up in
- *  columns. Nothing for a door or camera. */
+/** The last 24 hours' highs (↑) and lows (↓): a column per reading, its icon beside its high over its
+ *  low. Each column is as wide as its values, which never break across lines; with large text, the
+ *  columns that don't fit go on to a second line. Nothing for a door or camera. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HighsLows(d: Device) {
     val items = highsLows(d)
     if (items.isEmpty()) return
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for ((arrow, label, pick) in listOf(
-            Triple(Icons.Filled.ArrowUpward, "24-hour highs", { r: LowHigh -> r.high }),
-            Triple(Icons.Filled.ArrowDownward, "24-hour lows", { r: LowHigh -> r.low }),
-        )) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(arrow, contentDescription = label, modifier = Modifier.size(18.dp), tint = muted)
-                Spacer(Modifier.width(12.dp))
-                for ((key, range) in items) {
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            readingIcon(key),
-                            contentDescription = readingFormat(key).label,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(formatCompact(key, pick(range)), style = MaterialTheme.typography.bodyLarge)
+    val style = MaterialTheme.typography.bodyLarge
+    Row(Modifier.padding(top = 8.dp).fillMaxWidth()) {
+        // The arrows, in the same text style as the values so their lines match up at any text size
+        Column {
+            Text("↑", style = style, color = muted, modifier = Modifier.semantics { contentDescription = "24-hour highs" })
+            Text("↓", style = style, color = muted, modifier = Modifier.semantics { contentDescription = "24-hour lows" })
+        }
+        Spacer(Modifier.width(12.dp))
+        FlowRow(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for ((key, range) in items) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        readingIcon(key),
+                        contentDescription = readingFormat(key).label,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Column {
+                        Text(formatCompact(key, range.high), style = style, maxLines = 1, softWrap = false)
+                        Text(formatCompact(key, range.low), style = style, maxLines = 1, softWrap = false)
                     }
                 }
             }
