@@ -513,13 +513,14 @@ private data class ChartSpec(
     val title: String,
     val scale: Double = 1.0,
     val range: ClosedFloatingPointRange<Double>? = null,
+    val step: Double = 1.0,
 )
 
 private fun chartSpecs(d: Device): List<ChartSpec> = buildList {
     if (isDoor(d)) add(ChartSpec("open", "Open (% of each hour)", 100.0, 0.0..100.0))
     for ((key, _) in shownReadings(d.readings)) {
         val f = readingFormat(key)
-        add(ChartSpec(key, if (f.unit.isEmpty()) f.label else "${f.label} (${f.unit})"))
+        add(ChartSpec(key, if (f.unit.isEmpty()) f.label else "${f.label} (${f.unit})", f.scale, step = f.chartStep))
     }
 }
 
@@ -575,7 +576,7 @@ private fun SensorScreen(site: Site, id: String, vm: SensorViewModel, onPlayClip
                 if (h == null) {
                     CircularProgressIndicator()
                 } else {
-                    for (spec in charts) HourlyChart(h, spec.key, spec.title, spec.scale, spec.range)
+                    for (spec in charts) HourlyChart(h, spec.key, spec.title, spec.scale, spec.range, spec.step)
                 }
             }
         }

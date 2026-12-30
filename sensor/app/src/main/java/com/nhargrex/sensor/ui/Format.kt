@@ -64,14 +64,24 @@ fun placeIcon(p: Place): ImageVector = iconNamed(p.icon) ?: Icons.Filled.Place
 
 // ----- Readings
 
-/** How to show a reading. Readings the app doesn't know show their key and value. */
-data class ReadingFormat(val label: String, val unit: String, val decimals: Int)
+/** How to show a reading. Readings the app doesn't know show their key and value. [scale] converts
+ *  the value as the Pi sends it into [unit]; [chartStep] is what the chart's y axis rounds out to. */
+data class ReadingFormat(
+    val label: String,
+    val unit: String,
+    val decimals: Int,
+    val scale: Double = 1.0,
+    val chartStep: Double = 1.0,
+)
+
+/** The Pi sends pressure in hPa (the same as millibars); the app shows inches of mercury. */
+const val INHG_PER_HPA = 0.02953
 
 private val READINGS = mapOf(
     "temp_f" to ReadingFormat("Temperature", "°F", 1),
     "temp_c" to ReadingFormat("Temperature", "°C", 1),
     "humidity" to ReadingFormat("Humidity", "%", 0),
-    "pressure_hpa" to ReadingFormat("Pressure", "hPa", 1),
+    "pressure_hpa" to ReadingFormat("Pressure", "inHg", 2, scale = INHG_PER_HPA, chartStep = 0.1),
     "flow_lpm" to ReadingFormat("Flow", "L/min", 1),
     "total_l" to ReadingFormat("Water used", "L", 0),
     "open" to ReadingFormat("Door", "", 0),
@@ -83,7 +93,7 @@ fun readingFormat(key: String): ReadingFormat =
 
 fun formatReading(key: String, value: Double): String {
     val f = readingFormat(key)
-    val number = "%.${f.decimals}f".format(value)
+    val number = "%.${f.decimals}f".format(value * f.scale)
     return when {
         f.unit.isEmpty() -> number
         f.unit == "%" || f.unit.startsWith("°") -> number + f.unit
@@ -119,16 +129,17 @@ fun pressureTrend(d: Device): PressureTrend? {
     return PressureTrend(arrow, words, change)
 }
 
-/** "941.6 hPa ↘" (or "941.6 hPa –" while there's no trend yet). */
+/** "27.81 inHg ↘" (or "27.81 inHg –" while there's no trend yet). */
 fun pressureWithArrow(d: Device): String? {
     val p = d.readings["pressure_hpa"] ?: return null
     return "${formatReading("pressure_hpa", p)} ${pressureTrend(d)?.arrow ?: ""}".trim()
 }
 
-/** "Falling slowly: −1.2 hPa in 3 hours". */
+/** "Falling slowly: −0.04 inHg in 3 hours". (The trend's words go by the change in hPa, the usual
+ *  barometer bands; only the number shown is converted.) */
 fun pressureTrendText(t: PressureTrend): String =
     t.words.replaceFirstChar { it.uppercase() } +
-        (t.change?.let { ": %s hPa in 3 hours".format("%+.1f".format(it).replace('-', '−')) } ?: "")
+        (t.change?.let { ": %s inHg in 3 hours".format("%+.2f".format(it * INHG_PER_HPA).replace('-', '−')) } ?: "")
 
 // ----- Highs and lows over the last 24 hours (worked out by sensor-bridge)
 
@@ -145,10 +156,10 @@ fun readingIcon(key: String): ImageVector = when (key) {
     else -> Icons.Filled.Sensors
 }
 
-/** A value with a short unit only ("67.9°F", "44%", "942.3"): the icon says what it is. */
+/** A value with a short unit only ("67.9°F", "44%", "27.82"): the icon says what it is. */
 fun formatCompact(key: String, value: Double): String {
     val f = readingFormat(key)
-    val number = "%.${f.decimals}f".format(value)
+    val number = "%.${f.decimals}f".format(value * f.scale)
     return if (f.unit == "%" || f.unit.startsWith("°")) number + f.unit else number
 }
 

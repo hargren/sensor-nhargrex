@@ -35,7 +35,8 @@ import kotlin.math.floor
 
 /**
  * One reading's hourly history: three lines per hour, max, average and min. [scale] multiplies the
- * values (100 turns a door's 0..1 "open" into % of the hour); [range] fixes the y axis.
+ * values (100 turns a door's 0..1 "open" into % of the hour; 0.02953 turns hPa into inHg); [range] fixes the
+ * y axis, or else it fits the data, rounded out to a multiple of [step].
  */
 @Composable
 fun HourlyChart(
@@ -44,6 +45,7 @@ fun HourlyChart(
     title: String,
     scale: Double = 1.0,
     range: ClosedFloatingPointRange<Double>? = null,
+    step: Double = 1.0,
     modifier: Modifier = Modifier,
 ) {
     val points = remember(hours, key) { hours.mapNotNull { h -> h.stats[key]?.let { h.start to it } } }
@@ -76,7 +78,7 @@ fun HourlyChart(
         val yRange = range ?: run {
             val lo = points.minOf { it.second.min * scale }
             val hi = points.maxOf { it.second.max * scale }
-            floor(lo - 1)..ceil(hi + 1)
+            floor(lo / step - 1) * step..ceil(hi / step + 1) * step
         }
         val rangeProvider = remember(yRange) {
             CartesianLayerRangeProvider.fixed(minY = yRange.start, maxY = yRange.endInclusive)
