@@ -204,7 +204,8 @@ private fun SignedOut(onSignIn: () -> Unit) {
 }
 
 // ----- Home: each site's System (Pi) card and one card per location, no readings. With sensors
-// shared from others, each site gets a heading.
+// shared from others, each site gets a heading. Someone with no hub of their own who has sensors
+// shared with them sees only those: their own empty site would just say "Hub not responding".
 
 @Composable
 private fun HomeScreen(ui: UiState, onRefresh: () -> Unit, onOpen: (Screen) -> Unit) {
@@ -216,8 +217,9 @@ private fun HomeScreen(ui: UiState, onRefresh: () -> Unit, onOpen: (Screen) -> U
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            for (site in ui.sites) {
-                if (ui.sites.size > 1) {
+            val sites = ui.sites.filter { !it.mine || it.hub != null || it.devices.isNotEmpty() || ui.sites.size == 1 }
+            for (site in sites) {
+                if (sites.size > 1 || !site.mine) {
                     item(key = "heading-${site.owner}") {
                         Text(
                             site.name,
