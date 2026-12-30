@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -83,8 +81,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -467,42 +465,31 @@ private fun AlertLine(d: Device) {
     }
 }
 
-/** The last 24 hours' highs (↑) and lows (↓): a column per reading, its icon beside its high over its
- *  low. Each column is as wide as its values, which never break across lines; with large text, the
- *  columns that don't fit go on to a second line. Nothing for a door or camera. */
-@OptIn(ExperimentalLayoutApi::class)
+/** The last 24 hours' lows (↓) and highs (↑): a row per reading, its icon then the low and the high,
+ *  each in half of what's left of the row. Only two values share a row, so they fit (and line up
+ *  with the rows above and below) even with a large font size; a value never breaks across lines.
+ *  Nothing for a door or camera. */
 @Composable
 private fun HighsLows(d: Device) {
     val items = highsLows(d)
     if (items.isEmpty()) return
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val style = MaterialTheme.typography.bodyLarge
-    Row(Modifier.padding(top = 8.dp).fillMaxWidth()) {
-        // The arrows, in the same text style as the values so their lines match up at any text size
-        Column {
-            Text("↑", style = style, color = muted, modifier = Modifier.semantics { contentDescription = "24-hour highs" })
-            Text("↓", style = style, color = muted, modifier = Modifier.semantics { contentDescription = "24-hour lows" })
-        }
-        Spacer(Modifier.width(12.dp))
-        FlowRow(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            for ((key, range) in items) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        readingIcon(key),
-                        contentDescription = readingFormat(key).label,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Column {
-                        Text(formatCompact(key, range.high), style = style, maxLines = 1, softWrap = false)
-                        Text(formatCompact(key, range.low), style = style, maxLines = 1, softWrap = false)
-                    }
-                }
+    Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        for ((key, range) in items) {
+            val low = formatCompact(key, range.low)
+            val high = formatCompact(key, range.high)
+            val label = readingFormat(key).label
+            Row(
+                Modifier.fillMaxWidth().clearAndSetSemantics {
+                    contentDescription = "$label, 24-hour low $low, high $high"
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(readingIcon(key), contentDescription = null, modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(12.dp))
+                Text("↓ $low", style = style, maxLines = 1, softWrap = false, modifier = Modifier.weight(1f))
+                Text("↑ $high", style = style, maxLines = 1, softWrap = false, modifier = Modifier.weight(1f))
             }
         }
     }
